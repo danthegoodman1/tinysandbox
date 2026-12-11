@@ -154,7 +154,7 @@ export interface HostCallbackError {
 }
 
 export interface JsGlobalCallbackResponse {
-  value?: any
+  valueJson?: string
   error?: HostCallbackError
 }
 

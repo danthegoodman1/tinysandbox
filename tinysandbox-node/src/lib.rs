@@ -2,7 +2,8 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use napi::bindgen_prelude::{
@@ -65,7 +66,8 @@ const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
 #[napi]
 pub struct NativeHostContext {
     context: HostContext,
-    disposed: tokio::sync::watch::Sender<bool>,
+    disposed_flag: AtomicBool,
+    disposed: OnceLock<tokio::sync::watch::Sender<bool>>,
     deadline_ms: Option<f64>,
 }
 
@@ -81,7 +83,8 @@ impl NativeHostContext {
         });
         Self {
             context,
-            disposed: tokio::sync::watch::channel(false).0,
+            disposed_flag: AtomicBool::new(false),
+            disposed: OnceLock::new(),
             deadline_ms,
         }
     }
@@ -109,8 +112,14 @@ impl NativeHostContext {
     /// True when the execution/callback ends; false when the wrapper disposes its subscription.
     #[napi]
     pub async fn cancelled(&self) -> bool {
-        let mut disposed = self.disposed.subscribe();
-        if *disposed.borrow() {
+        if self.disposed_flag.load(Ordering::Acquire) {
+            return false;
+        }
+        let tx = self
+            .disposed
+            .get_or_init(|| tokio::sync::watch::channel(false).0);
+        let mut disposed = tx.subscribe();
+        if self.disposed_flag.load(Ordering::Acquire) || *disposed.borrow() {
             return false;
         }
         tokio::select! {
@@ -121,7 +130,10 @@ impl NativeHostContext {
 
     #[napi]
     pub fn dispose(&self) {
-        self.disposed.send_replace(true);
+        self.disposed_flag.store(true, Ordering::Release);
+        if let Some(tx) = self.disposed.get() {
+            tx.send_replace(true);
+        }
     }
 }
 
@@ -755,7 +767,11 @@ async fn call_js_global(
     if let Some(error) = response.error {
         return Err(host_error_from_callback(error));
     }
-    Ok(response.value.unwrap_or(Value::Null))
+    match response.value_json {
+        Some(json) => serde_json::from_str(&json)
+            .map_err(|err| HostError::new(format!("invalid host global return value: {err}"))),
+        None => Ok(Value::Null),
+    }
 }
 
 async fn call_js_fetch(
@@ -1282,7 +1298,7 @@ pub struct CommandOutput {
 
 #[napi(object)]
 pub struct JsGlobalCallbackResponse {
-    pub value: Option<Value>,
+    pub value_json: Option<String>,
     pub error: Option<HostCallbackError>,
 }
 

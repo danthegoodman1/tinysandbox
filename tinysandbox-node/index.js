@@ -78,8 +78,18 @@ function wrapCommands(commands) {
       async (call, nativeContext) => {
         const host = callbackContext(nativeContext)
         try {
-          host.context.signal.throwIfAborted()
-          return normalizeCommandOutput(await command({ ...call, ...host.context }))
+          host.throwIfCancelled()
+          const commandCall = {
+            ...call,
+            deadlineMs: host.context.deadlineMs,
+            remainingTimeMs: host.context.remainingTimeMs,
+            isCancelled: host.context.isCancelled
+          }
+          Object.defineProperty(commandCall, 'signal', {
+            enumerable: true,
+            get: () => host.context.signal
+          })
+          return normalizeCommandOutput(await command(commandCall))
         } catch (err) {
           return {
             exitCode: 1,
@@ -103,8 +113,8 @@ function wrapGlobals(globals) {
         async (args, nativeContext) => {
           const host = callbackContext(nativeContext)
           try {
-            host.context.signal.throwIfAborted()
-            return { value: normalizeJsonValue(await global(args, host.context)) }
+            host.throwIfCancelled()
+            return { valueJson: serializeJsonValue(await global(args, host.context)) }
           } catch (err) {
             return { error: callbackErrorPayload(err) }
           } finally {
@@ -121,7 +131,7 @@ function wrapFetch(fetch) {
   return async (request, nativeContext) => {
     const host = callbackContext(nativeContext)
     try {
-      host.context.signal.throwIfAborted()
+      host.throwIfCancelled()
       return { response: normalizeFetchResponse(await fetch(normalizeFetchRequest(request), host.context)) }
     } catch (err) {
       return { error: callbackErrorPayload(err) }
@@ -132,20 +142,46 @@ function wrapFetch(fetch) {
 }
 
 function callbackContext(native) {
-  const controller = new AbortController()
+  let controller = null
+  let subscribed = false
   let active = true
-  const abort = () => controller.abort(new DOMException('Host callback cancelled', 'AbortError'))
-  const isCancelled = () => {
-    if (native.isCancelled()) abort()
-    return controller.signal.aborted
+  let abortedReason = null
+
+  const abortWith = (reason) => {
+    if (abortedReason === null) abortedReason = reason
+    if (controller && !controller.signal.aborted) controller.abort(reason)
   }
-  isCancelled()
-  // Subscribe to the Rust invocation's actual cancellation state. Disposing
-  // resolves this subscription after settlement; no independent timer survives.
-  native.cancelled().then((cancelled) => { if (active && cancelled) abort() })
+  const abortCancelled = () => abortWith(new DOMException('Host callback cancelled', 'AbortError'))
+
+  const isCancelled = () => {
+    if (native.isCancelled()) abortCancelled()
+    return abortedReason !== null
+  }
+
+  const getSignal = () => {
+    if (controller === null) {
+      controller = new AbortController()
+      if (abortedReason !== null) {
+        controller.abort(abortedReason)
+      } else if (native.isCancelled()) {
+        abortCancelled()
+      }
+    }
+    if (!subscribed && active && !controller.signal.aborted) {
+      subscribed = true
+      // Subscribe lazily to the Rust invocation's cancellation state only when
+      // the callback actually accesses `context.signal`. Disposing resolves
+      // this subscription after settlement; no independent timer survives.
+      native.cancelled().then((cancelled) => { if (active && cancelled) abortCancelled() })
+    }
+    return controller.signal
+  }
+
   return {
     context: Object.freeze({
-      signal: controller.signal,
+      get signal() {
+        return getSignal()
+      },
       deadlineMs: native.deadlineMs ?? null,
       remainingTimeMs: () => {
         isCancelled()
@@ -153,10 +189,16 @@ function callbackContext(native) {
       },
       isCancelled
     }),
+    throwIfCancelled: () => {
+      if (native.isCancelled()) {
+        abortCancelled()
+        throw abortedReason
+      }
+    },
     dispose: () => {
       active = false
-      native.dispose()
-      controller.abort(new DOMException('Host callback completed', 'AbortError'))
+      if (subscribed) native.dispose()
+      abortWith(new DOMException('Host callback completed', 'AbortError'))
     }
   }
 }
@@ -178,9 +220,16 @@ function wrapVfs(vfs) {
   ]))
 }
 
-function normalizeJsonValue(value) {
+function serializeJsonValue(value) {
+  if (value === null) return 'null'
+  const kind = typeof value
+  if (kind === 'boolean' || kind === 'string') return JSON.stringify(value)
+  if (kind === 'number') {
+    if (Number.isFinite(value)) return JSON.stringify(value)
+    throw new TypeError('host global return value must contain only finite numbers')
+  }
   validateJsonValue(value, new Set())
-  return JSON.parse(JSON.stringify(value))
+  return JSON.stringify(value)
 }
 
 function validateJsonValue(value, seen) {

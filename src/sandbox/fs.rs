@@ -352,16 +352,6 @@ impl Fs {
     pub async fn read_file_bounded(&self, path: &str, limit: usize) -> VfsResult<Vec<u8>> {
         let path = self.resolve(path);
         self.check_path(&path)?;
-        if path == "/bin" {
-            return Err(VfsError::new(Errno::EISDIR));
-        }
-        if let Some(name) = path.strip_prefix("/bin/") {
-            return if self.bin_commands.contains(name) {
-                Ok(Vec::new())
-            } else {
-                Err(VfsError::new(Errno::ENOENT))
-            };
-        }
         let limit = limit.min(self.limits().host_input_bytes);
         let handle = self.open(&path, OpenMode::read_only()).await?;
         let _owned = OpenHandoff {
@@ -456,7 +446,11 @@ impl Fs {
         if is_bin_path(&path) {
             return Err(if path == "/bin" {
                 VfsError::new(Errno::EISDIR)
-            } else if !mode.write && !self.bin_commands.contains(path.trim_start_matches("/bin/")) {
+            } else if !mode.write
+                && path
+                    .strip_prefix("/bin/")
+                    .is_none_or(|name| name.contains('/') || !self.bin_commands.contains(name))
+            {
                 VfsError::new(Errno::ENOENT)
             } else {
                 VfsError::new(Errno::EACCES)

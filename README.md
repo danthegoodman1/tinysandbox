@@ -650,13 +650,13 @@ async fn main() {
         .js_global("secret_get", |_args| async { Ok(json!({ "value": "redacted" })) })
         .js_prelude(
             "const secretGet = globalThis.secret_get; \
-             globalThis.readSecret = () => secretGet({}).value; \
+             globalThis.readSecret = async () => (await secretGet({})).value; \
              delete globalThis.secret_get",
         )
         .build();
 
     let result = sandbox
-        .exec("js -e 'console.log(readSecret(), typeof secret_get)'")
+        .exec("js -e 'console.log(await readSecret(), typeof secret_get)'")
         .await;
     assert_eq!(result.stdout, "redacted undefined\n");
 }
@@ -674,10 +674,10 @@ const sandbox = new Sandbox({
     secretGet: () => ({ value: 'redacted' })
   },
   jsPrelude:
-    'const secretGet = globalThis.secretGet; globalThis.readSecret = () => secretGet({}).value; delete globalThis.secretGet'
+    'const secretGet = globalThis.secretGet; globalThis.readSecret = async () => (await secretGet({})).value; delete globalThis.secretGet'
 })
 
-const result = await sandbox.exec("js -e 'console.log(readSecret(), typeof secretGet)'")
+const result = await sandbox.exec("js -e 'console.log(await readSecret(), typeof secretGet)'")
 console.assert(result.stdout === 'redacted undefined\n')
 ```
 
@@ -907,8 +907,9 @@ discarded and any multipart upload is aborted on a best-effort basis. Close
 consumes the handle even on failure. Catching a write error in a guest cannot
 make teardown publish a partial replacement; the original object stays intact.
 
-Handles that never write cost nothing extra: `touch` on an existing object and
-a read-write open that is only read never download or replace it.
+Handles that never write cost nothing extra: `touch` on an existing object never
+downloads or replaces it, and a read-write open that is only read serves ranged
+reads directly without buffering the whole object or replacing it.
 
 Writes carry preconditions so a concurrent replacement fails instead of being
 silently overwritten: `If-None-Match: *` makes `create_new` a real exclusive

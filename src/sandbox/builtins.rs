@@ -178,23 +178,34 @@ fn cat(ctx: CommandContext) -> CommandFuture {
             ..
         } = ctx;
         let mut flags = CatFlags::default();
-        let mut paths = Vec::new();
-        for arg in args {
-            if arg.starts_with('-') && arg != "-" {
-                for flag in arg.chars().skip(1) {
-                    match flag {
-                        'n' => flags.number = true,
-                        'b' => flags.number_nonblank = true,
-                        's' => flags.squeeze = true,
-                        'E' => flags.show_ends = true,
-                        'T' => flags.show_tabs = true,
-                        _ => return unsupported("cat", &format!("-{flag}"), &mut stderr).await,
-                    }
-                }
-            } else {
-                paths.push(arg);
+        let mut paths = match parse_short_flags("cat", args, &mut stderr, 1, |flag| match flag {
+            'n' => {
+                flags.number = true;
+                true
             }
-        }
+            'b' => {
+                flags.number_nonblank = true;
+                true
+            }
+            's' => {
+                flags.squeeze = true;
+                true
+            }
+            'E' => {
+                flags.show_ends = true;
+                true
+            }
+            'T' => {
+                flags.show_tabs = true;
+                true
+            }
+            _ => false,
+        })
+        .await
+        {
+            Ok(paths) => paths,
+            Err(result) => return result,
+        };
         if paths.is_empty() {
             paths.push("-".to_string());
         }
@@ -360,8 +371,8 @@ fn pwd(ctx: CommandContext) -> CommandFuture {
             mut stderr,
             ..
         } = ctx;
-        if let Some(flag) = unsupported_flag(&args) {
-            return unsupported("pwd", flag, &mut stderr).await;
+        if let Err(result) = parse_short_flags("pwd", args, &mut stderr, 1, |_| false).await {
+            return result;
         }
         if stdout
             .write_all(format!("{cwd}\n").as_bytes())
@@ -515,20 +526,22 @@ fn ls(ctx: CommandContext) -> CommandFuture {
         } = ctx;
         let mut all = false;
         let mut long = false;
-        let mut paths = Vec::new();
-        for arg in args {
-            if arg.starts_with('-') && arg != "-" {
-                for flag in arg.chars().skip(1) {
-                    match flag {
-                        'a' => all = true,
-                        'l' => long = true,
-                        _ => return unsupported("ls", &format!("-{flag}"), &mut stderr).await,
-                    }
-                }
-            } else {
-                paths.push(arg);
+        let mut paths = match parse_short_flags("ls", args, &mut stderr, 1, |flag| match flag {
+            'a' => {
+                all = true;
+                true
             }
-        }
+            'l' => {
+                long = true;
+                true
+            }
+            _ => false,
+        })
+        .await
+        {
+            Ok(paths) => paths,
+            Err(result) => return result,
+        };
         if paths.is_empty() {
             paths.push(".".to_owned());
         }
@@ -584,16 +597,18 @@ fn mkdir(ctx: CommandContext) -> CommandFuture {
             ..
         } = ctx;
         let mut parents = false;
-        let mut paths = Vec::new();
-        for arg in args {
-            match arg.as_str() {
-                "-p" => parents = true,
-                flag if flag.starts_with('-') => {
-                    return unsupported("mkdir", flag, &mut stderr).await;
-                }
-                _ => paths.push(arg),
+        let paths = match parse_short_flags("mkdir", args, &mut stderr, 1, |flag| match flag {
+            'p' => {
+                parents = true;
+                true
             }
-        }
+            _ => false,
+        })
+        .await
+        {
+            Ok(paths) => paths,
+            Err(result) => return result,
+        };
         if paths.is_empty() {
             let _ = stderr.write_all(b"mkdir: missing operand\n").await;
             return CommandResult::new(1);
@@ -622,15 +637,16 @@ fn touch(ctx: CommandContext) -> CommandFuture {
             mut stderr,
             ..
         } = ctx;
-        if let Some(flag) = unsupported_flag(&args) {
-            return unsupported("touch", flag, &mut stderr).await;
-        }
-        if args.is_empty() {
+        let paths = match parse_short_flags("touch", args, &mut stderr, 1, |_| false).await {
+            Ok(paths) => paths,
+            Err(result) => return result,
+        };
+        if paths.is_empty() {
             let _ = stderr.write_all(b"touch: missing file operand\n").await;
             return CommandResult::new(1);
         }
         let mut exit = 0;
-        for path in args {
+        for path in paths {
             if let Err(err) = fs.touch(&path).await {
                 exit = 1;
                 write_vfs_error(&mut stderr, "touch", &path, err).await;
@@ -648,8 +664,17 @@ fn cp(ctx: CommandContext) -> CommandFuture {
             mut stderr,
             ..
         } = ctx;
-        let (recursive, paths) = match parse_recursive_args("cp", args, &mut stderr).await {
-            Ok(parsed) => parsed,
+        let mut recursive = false;
+        let paths = match parse_short_flags("cp", args, &mut stderr, 1, |flag| match flag {
+            'r' | 'R' => {
+                recursive = true;
+                true
+            }
+            _ => false,
+        })
+        .await
+        {
+            Ok(paths) => paths,
             Err(result) => return result,
         };
         if paths.len() < 2 {
@@ -687,15 +712,16 @@ fn mv(ctx: CommandContext) -> CommandFuture {
             mut stderr,
             ..
         } = ctx;
-        if let Some(flag) = unsupported_flag(&args) {
-            return unsupported("mv", flag, &mut stderr).await;
-        }
-        if args.len() < 2 {
+        let paths = match parse_short_flags("mv", args, &mut stderr, 1, |_| false).await {
+            Ok(paths) => paths,
+            Err(result) => return result,
+        };
+        if paths.len() < 2 {
             let _ = stderr.write_all(b"mv: missing file operand\n").await;
             return CommandResult::new(1);
         }
-        let dest = args.last().cloned().unwrap_or_default();
-        let sources = &args[..args.len() - 1];
+        let dest = paths.last().cloned().unwrap_or_default();
+        let sources = &paths[..paths.len() - 1];
         if sources.len() > 1
             && !matches!(fs.stat(&dest).await, Ok(meta) if meta.file_type == FileType::Directory)
         {
@@ -726,20 +752,22 @@ fn rm(ctx: CommandContext) -> CommandFuture {
         } = ctx;
         let mut recursive = false;
         let mut force = false;
-        let mut paths = Vec::new();
-        for arg in args {
-            if arg.starts_with('-') && arg != "-" {
-                for flag in arg.chars().skip(1) {
-                    match flag {
-                        'r' | 'R' => recursive = true,
-                        'f' => force = true,
-                        _ => return unsupported("rm", &format!("-{flag}"), &mut stderr).await,
-                    }
-                }
-            } else {
-                paths.push(arg);
+        let paths = match parse_short_flags("rm", args, &mut stderr, 1, |flag| match flag {
+            'r' | 'R' => {
+                recursive = true;
+                true
             }
-        }
+            'f' => {
+                force = true;
+                true
+            }
+            _ => false,
+        })
+        .await
+        {
+            Ok(paths) => paths,
+            Err(result) => return result,
+        };
         if paths.is_empty() {
             if force {
                 return CommandResult::success();
@@ -777,31 +805,35 @@ fn grep(ctx: CommandContext) -> CommandFuture {
             ..
         } = ctx;
         let mut flags = GrepFlags::default();
-        let mut positional = Vec::new();
-        for arg in args {
-            if arg.starts_with('-') && arg != "-" {
-                for flag in arg.chars().skip(1) {
-                    match flag {
-                        'i' => flags.ignore_case = true,
-                        'v' => flags.invert = true,
-                        'n' => flags.line_numbers = true,
-                        'c' => flags.count = true,
-                        'r' | 'R' => flags.recursive = true,
-                        _ => {
-                            return unsupported_with_code(
-                                "grep",
-                                &format!("-{flag}"),
-                                &mut stderr,
-                                2,
-                            )
-                            .await;
-                        }
-                    }
+        let mut positional =
+            match parse_short_flags("grep", args, &mut stderr, 2, |flag| match flag {
+                'i' => {
+                    flags.ignore_case = true;
+                    true
                 }
-            } else {
-                positional.push(arg);
-            }
-        }
+                'v' => {
+                    flags.invert = true;
+                    true
+                }
+                'n' => {
+                    flags.line_numbers = true;
+                    true
+                }
+                'c' => {
+                    flags.count = true;
+                    true
+                }
+                'r' | 'R' => {
+                    flags.recursive = true;
+                    true
+                }
+                _ => false,
+            })
+            .await
+            {
+                Ok(positional) => positional,
+                Err(result) => return result,
+            };
         if positional.is_empty() {
             let _ = stderr.write_all(b"grep: missing pattern\n").await;
             return CommandResult::new(2);
@@ -921,29 +953,26 @@ fn sort(ctx: CommandContext) -> CommandFuture {
         let mut reverse = false;
         let mut numeric = false;
         let mut unique = false;
-        let mut files = Vec::new();
-        for arg in args {
-            if arg.starts_with('-') && arg != "-" {
-                for flag in arg.chars().skip(1) {
-                    match flag {
-                        'r' => reverse = true,
-                        'n' => numeric = true,
-                        'u' => unique = true,
-                        _ => {
-                            return unsupported_with_code(
-                                "sort",
-                                &format!("-{flag}"),
-                                &mut stderr,
-                                2,
-                            )
-                            .await;
-                        }
-                    }
-                }
-            } else {
-                files.push(arg);
+        let files = match parse_short_flags("sort", args, &mut stderr, 2, |flag| match flag {
+            'r' => {
+                reverse = true;
+                true
             }
-        }
+            'n' => {
+                numeric = true;
+                true
+            }
+            'u' => {
+                unique = true;
+                true
+            }
+            _ => false,
+        })
+        .await
+        {
+            Ok(files) => files,
+            Err(result) => return result,
+        };
         // Sorting is the one text builtin that must see the full input before
         // it can produce GNU-compatible ordering.
         let input = match read_inputs(
@@ -1014,18 +1043,26 @@ fn uniq(ctx: CommandContext) -> CommandFuture {
         let mut count = false;
         let mut repeated = false;
         let mut unique_only = false;
-        let mut files = Vec::new();
-        for arg in args {
-            match arg.as_str() {
-                "-c" => count = true,
-                "-d" => repeated = true,
-                "-u" => unique_only = true,
-                flag if flag.starts_with('-') => {
-                    return unsupported("uniq", flag, &mut stderr).await;
-                }
-                _ => files.push(arg),
+        let files = match parse_short_flags("uniq", args, &mut stderr, 1, |flag| match flag {
+            'c' => {
+                count = true;
+                true
             }
-        }
+            'd' => {
+                repeated = true;
+                true
+            }
+            'u' => {
+                unique_only = true;
+                true
+            }
+            _ => false,
+        })
+        .await
+        {
+            Ok(files) => files,
+            Err(result) => return result,
+        };
         if files.len() > 1 {
             let _ = stderr.write_all(b"uniq: extra operand\n").await;
             return CommandResult::new(1);
@@ -1082,21 +1119,26 @@ fn wc(ctx: CommandContext) -> CommandFuture {
         let mut show_lines = false;
         let mut show_words = false;
         let mut show_bytes = false;
-        let mut files = Vec::new();
-        for arg in args {
-            if arg.starts_with('-') && arg != "-" {
-                for flag in arg.chars().skip(1) {
-                    match flag {
-                        'l' => show_lines = true,
-                        'w' => show_words = true,
-                        'c' => show_bytes = true,
-                        _ => return unsupported("wc", &format!("-{flag}"), &mut stderr).await,
-                    }
-                }
-            } else {
-                files.push(arg);
+        let files = match parse_short_flags("wc", args, &mut stderr, 1, |flag| match flag {
+            'l' => {
+                show_lines = true;
+                true
             }
-        }
+            'w' => {
+                show_words = true;
+                true
+            }
+            'c' => {
+                show_bytes = true;
+                true
+            }
+            _ => false,
+        })
+        .await
+        {
+            Ok(files) => files,
+            Err(result) => return result,
+        };
         if !show_lines && !show_words && !show_bytes {
             show_lines = true;
             show_words = true;
@@ -1195,6 +1237,11 @@ fn sed(ctx: CommandContext) -> CommandFuture {
             mut stderr,
             ..
         } = ctx;
+        let args = if args.first().map(String::as_str) == Some("--") {
+            &args[1..]
+        } else {
+            &args[..]
+        };
         if args.is_empty() {
             let _ = stderr.write_all(b"sed: missing command\n").await;
             return CommandResult::new(1);
@@ -1283,12 +1330,16 @@ fn stat(ctx: CommandContext) -> CommandFuture {
             mut stderr,
             ..
         } = ctx;
-        if args.is_empty() {
+        let paths = match parse_short_flags("stat", args, &mut stderr, 1, |_| false).await {
+            Ok(paths) => paths,
+            Err(result) => return result,
+        };
+        if paths.is_empty() {
             let _ = stderr.write_all(b"stat: missing operand\n").await;
             return CommandResult::new(1);
         }
         let mut exit = 0;
-        for path in args {
+        for path in paths {
             match fs.stat(&path).await {
                 Ok(metadata) => {
                     let kind = if metadata.file_type == FileType::Directory {
@@ -1327,13 +1378,25 @@ async fn head_tail(ctx: CommandContext, head_mode: bool) -> CommandResult {
     let mut n = TailCount::Last(10);
     let mut verbose = false;
     let mut files = Vec::new();
+    let mut end_of_options = false;
     let mut i = 0;
     while i < args.len() {
-        match args[i].as_str() {
-            "-v" => {
-                verbose = true;
+        let arg = args[i].as_str();
+        if !end_of_options {
+            if arg == "--" {
+                end_of_options = true;
+                i += 1;
+                continue;
             }
-            "-n" => {
+            if arg.starts_with("--") {
+                return unsupported(cmd, arg, &mut stderr).await;
+            }
+            if arg == "-v" {
+                verbose = true;
+                i += 1;
+                continue;
+            }
+            if arg == "-n" {
                 i += 1;
                 let Some(value) = args.get(i) else {
                     let _ = stderr
@@ -1354,10 +1417,30 @@ async fn head_tail(ctx: CommandContext, head_mode: bool) -> CommandResult {
                         return CommandResult::new(1);
                     }
                 }
+                i += 1;
+                continue;
             }
-            flag if flag.starts_with('-') => return unsupported(cmd, flag, &mut stderr).await,
-            path => files.push(path.to_owned()),
+            if arg.starts_with('-') && arg != "-" {
+                if let Some(value) = arg.strip_prefix("-n") {
+                    match parse_head_tail_count(value, head_mode) {
+                        Ok(value) => n = value,
+                        Err(_) => {
+                            let _ = stderr
+                                .write_all(
+                                    format!("{cmd}: invalid number of lines: '{value}'\n")
+                                        .as_bytes(),
+                                )
+                                .await;
+                            return CommandResult::new(1);
+                        }
+                    }
+                    i += 1;
+                    continue;
+                }
+                return unsupported(cmd, arg, &mut stderr).await;
+            }
         }
+        files.push(arg.to_owned());
         i += 1;
     }
     let mut stdout = BufWriter::with_capacity(STREAM_CHUNK_BYTES, stdout);
@@ -1367,14 +1450,15 @@ async fn head_tail(ctx: CommandContext, head_mode: bool) -> CommandResult {
         head_mode,
         window_bytes: limits.tail_input_bytes,
     };
+    let mut exit = 0;
     if files.is_empty() {
         if let Err(err) = head_tail_reader(
             &mut stdin,
             &mut stdout,
             "standard input",
-            false,
+            show_headers,
             settings,
-            0,
+            false,
         )
         .await
         {
@@ -1385,33 +1469,48 @@ async fn head_tail(ctx: CommandContext, head_mode: bool) -> CommandResult {
             return CommandResult::failure();
         }
     } else {
-        for (index, file) in files.iter().enumerate() {
+        let mut printed_any = false;
+        for file in &files {
             let result = if file == "-" {
-                head_tail_reader(&mut stdin, &mut stdout, file, show_headers, settings, index).await
+                let res = head_tail_reader(
+                    &mut stdin,
+                    &mut stdout,
+                    "standard input",
+                    show_headers,
+                    settings,
+                    printed_any,
+                )
+                .await;
+                printed_any = true;
+                res
             } else {
                 match fs.stream_reader(file).await {
                     Ok(mut reader) => {
-                        head_tail_reader(
+                        let res = head_tail_reader(
                             &mut reader,
                             &mut stdout,
                             file,
                             show_headers,
                             settings,
-                            index,
+                            printed_any,
                         )
-                        .await
+                        .await;
+                        printed_any = true;
+                        res
                     }
                     Err(err) => {
                         let _ = stdout.flush().await;
                         write_vfs_error(&mut stderr, cmd, file, err).await;
-                        return CommandResult::new(1);
+                        exit = 1;
+                        continue;
                     }
                 }
             };
             if let Err(err) = result {
                 let _ = stdout.flush().await;
                 if report_stream_error(&mut stderr, cmd, file, err).await {
-                    return CommandResult::new(1);
+                    exit = 1;
+                    continue;
                 }
                 return CommandResult::failure();
             }
@@ -1423,7 +1522,7 @@ async fn head_tail(ctx: CommandContext, head_mode: bool) -> CommandResult {
         }
         return CommandResult::failure();
     }
-    CommandResult::success()
+    CommandResult::new(exit)
 }
 
 async fn head_tail_reader<W: AsyncWrite + Unpin>(
@@ -1432,7 +1531,7 @@ async fn head_tail_reader<W: AsyncWrite + Unpin>(
     label: &str,
     show_header: bool,
     settings: HeadTailSettings,
-    index: usize,
+    separate_header: bool,
 ) -> io::Result<()> {
     let HeadTailSettings {
         count,
@@ -1440,7 +1539,7 @@ async fn head_tail_reader<W: AsyncWrite + Unpin>(
         window_bytes,
     } = settings;
     if show_header {
-        if index > 0 {
+        if separate_header {
             stdout.write_all(b"\n").await?;
         }
         stdout.write_all(b"==> ").await?;
@@ -1514,10 +1613,44 @@ async fn unsupported_with_code(
     CommandResult::new(exit_code)
 }
 
-fn unsupported_flag(args: &[String]) -> Option<&str> {
-    args.iter()
-        .find(|arg| arg.starts_with('-') && arg.as_str() != "-")
-        .map(String::as_str)
+/// Parses short options (with `--` ending option parsing) and returns
+/// positional operands. Bare `"-"` is always treated as an operand.
+async fn parse_short_flags(
+    cmd: &str,
+    args: Vec<String>,
+    stderr: &mut BoxAsyncWrite,
+    error_exit: i32,
+    mut on_flag: impl FnMut(char) -> bool,
+) -> Result<Vec<String>, CommandResult> {
+    let mut positional = Vec::new();
+    let mut end_of_options = false;
+    for arg in args {
+        if !end_of_options {
+            if arg == "--" {
+                end_of_options = true;
+                continue;
+            }
+            if arg.starts_with("--") {
+                return Err(unsupported_with_code(cmd, &arg, stderr, error_exit).await);
+            }
+            if arg.starts_with('-') && arg != "-" {
+                for flag in arg.chars().skip(1) {
+                    if !on_flag(flag) {
+                        return Err(unsupported_with_code(
+                            cmd,
+                            &format!("-{flag}"),
+                            stderr,
+                            error_exit,
+                        )
+                        .await);
+                    }
+                }
+                continue;
+            }
+        }
+        positional.push(arg);
+    }
+    Ok(positional)
 }
 
 async fn write_vfs_error(stderr: &mut BoxAsyncWrite, cmd: &str, path: &str, err: VfsError) {
@@ -1761,28 +1894,6 @@ async fn mkdir_p(fs: &Fs, path: &str) -> Result<(), VfsError> {
         ensure_directory(fs, &current).await?;
     }
     Ok(())
-}
-
-async fn parse_recursive_args(
-    cmd: &str,
-    args: Vec<String>,
-    stderr: &mut BoxAsyncWrite,
-) -> Result<(bool, Vec<String>), CommandResult> {
-    let mut recursive = false;
-    let mut paths = Vec::new();
-    for arg in args {
-        if arg.starts_with('-') && arg != "-" {
-            for flag in arg.chars().skip(1) {
-                match flag {
-                    'r' | 'R' => recursive = true,
-                    _ => return Err(unsupported(cmd, &format!("-{flag}"), stderr).await),
-                }
-            }
-        } else {
-            paths.push(arg);
-        }
-    }
-    Ok((recursive, paths))
 }
 
 async fn destination_for(fs: &Fs, source: &str, dest: &str) -> String {
@@ -2196,7 +2307,6 @@ impl LineBuffer {
 
 fn line_text_lossy(line: &[u8]) -> Cow<'_, str> {
     let body = line.strip_suffix(b"\n").unwrap_or(line);
-    let body = body.strip_suffix(b"\r").unwrap_or(body);
     String::from_utf8_lossy(body)
 }
 
@@ -2357,7 +2467,8 @@ fn numeric_key(line: &str) -> f64 {
     let trimmed = line.trim_start();
     let mut end = 0;
     let mut chars = trimmed.char_indices().peekable();
-    if matches!(chars.peek(), Some((_, '+' | '-'))) {
+    // POSIX/GNU sort -n recognizes only '-' as a numeric sign.
+    if matches!(chars.peek(), Some((_, '-'))) {
         let (_, sign) = chars.next().expect("peeked sign");
         end = sign.len_utf8();
     }
@@ -2376,6 +2487,7 @@ fn numeric_key(line: &str) -> f64 {
         end += dot.len_utf8();
         while let Some((index, ch)) = chars.peek().copied() {
             if ch.is_ascii_digit() {
+                digits += 1;
                 end = index + ch.len_utf8();
                 chars.next();
             } else {
@@ -2386,7 +2498,8 @@ fn numeric_key(line: &str) -> f64 {
     if digits == 0 {
         0.0
     } else {
-        trimmed[..end].parse::<f64>().unwrap_or(0.0)
+        let value = trimmed[..end].parse::<f64>().unwrap_or(0.0);
+        if value == 0.0 { 0.0 } else { value }
     }
 }
 
