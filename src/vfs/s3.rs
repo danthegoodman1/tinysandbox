@@ -201,7 +201,10 @@ impl S3Vfs {
     }
 
     fn components(&self, path: &str) -> VfsResult<Vec<String>> {
-        normalize_path(path)
+        Ok(normalize_path(path)?
+            .into_iter()
+            .map(str::to_owned)
+            .collect())
     }
 
     fn key(&self, components: &[String]) -> String {

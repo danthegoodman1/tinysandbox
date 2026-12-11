@@ -370,13 +370,13 @@ impl Fs {
         };
         let result = async {
             let mut out = Vec::new();
+            let mut chunk = vec![0_u8; STREAM_CHUNK_BYTES.min(limit.saturating_add(1))];
             loop {
                 self.checkpoint().await?;
                 let want =
                     STREAM_CHUNK_BYTES.min(limit.saturating_sub(out.len()).saturating_add(1));
-                let (buf, n) = self
-                    .read_at(handle, out.len() as u64, vec![0; want])
-                    .await?;
+                chunk.resize(want, 0);
+                let (buf, n) = self.read_at(handle, out.len() as u64, chunk).await?;
                 if n == 0 {
                     return Ok(out);
                 }
@@ -384,6 +384,7 @@ impl Fs {
                     return Err(VfsError::new(Errno::EFBIG));
                 }
                 out.extend_from_slice(&buf[..n]);
+                chunk = buf;
             }
         }
         .await;
@@ -577,6 +578,161 @@ impl Fs {
                 }
                 Ok((buf, n))
             }
+        }
+    }
+
+    /// Fast inline read for fast sync handles; returns `None` if async/blocking
+    /// dispatch is required.
+    pub(crate) fn try_read_at_fast(
+        &self,
+        handle: FileHandle,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> Option<VfsResult<usize>> {
+        if let Err(err) = self.check() {
+            return Some(Err(err));
+        }
+        if buf.len() > self.max_io_bytes() {
+            return Some(Err(VfsError::new(Errno::EFBIG)));
+        }
+        let (backend, inner) = match self.vfs.resolve_handle(handle) {
+            Ok(resolved) => resolved,
+            Err(err) => return Some(Err(err)),
+        };
+        match backend {
+            MountEntry::Sync(vfs) if vfs.is_fast_handle(inner) => {
+                Some(vfs.read_at(inner, offset, buf).and_then(|n| {
+                    if n > buf.len() {
+                        Err(VfsError::new(Errno::EIO))
+                    } else {
+                        Ok(n)
+                    }
+                }))
+            }
+            _ => None,
+        }
+    }
+
+    /// Fast inline write for fast sync handles; writes all bytes of `data`
+    /// without cloning or spawning. Returns `None` if async/blocking dispatch
+    /// is required.
+    pub(crate) fn try_write_all_at_fast(
+        &self,
+        handle: FileHandle,
+        mut offset: u64,
+        data: &[u8],
+    ) -> Option<VfsResult<usize>> {
+        if let Err(err) = self.check() {
+            return Some(Err(err));
+        }
+        if data.len() > self.max_io_bytes() {
+            return Some(Err(VfsError::new(Errno::EFBIG)));
+        }
+        let (backend, inner) = match self.vfs.resolve_handle(handle) {
+            Ok(resolved) => resolved,
+            Err(err) => return Some(Err(err)),
+        };
+        match backend {
+            MountEntry::Sync(vfs) if vfs.is_fast_handle(inner) => {
+                let mut written = 0;
+                while written < data.len() {
+                    match vfs.write_at(inner, offset, &data[written..]) {
+                        Ok(0) => return Some(Err(VfsError::new(Errno::ENOSPC))),
+                        Ok(n) if n > data.len() - written => {
+                            return Some(Err(VfsError::new(Errno::EIO)));
+                        }
+                        Ok(n) => {
+                            written += n;
+                            offset = offset.saturating_add(n as u64);
+                        }
+                        Err(err) => return Some(Err(err)),
+                    }
+                }
+                Some(Ok(written))
+            }
+            _ => None,
+        }
+    }
+
+    /// Writes all bytes of `data` at `offset` without copying `data` a second
+    /// time for sync backends.
+    pub(crate) async fn write_all_at(
+        &self,
+        handle: FileHandle,
+        mut offset: u64,
+        data: Vec<u8>,
+    ) -> VfsResult<usize> {
+        self.check()?;
+        if data.len() > self.max_io_bytes() {
+            return Err(VfsError::new(Errno::EFBIG));
+        }
+        let (backend, inner) = self.vfs.resolve_handle(handle)?;
+        let total = data.len();
+        match backend {
+            MountEntry::Sync(vfs) => {
+                let fast = vfs.is_fast_handle(inner);
+                let mut op = move || {
+                    let mut written = 0;
+                    while written < data.len() {
+                        let n = vfs.write_at(inner, offset, &data[written..])?;
+                        if n == 0 {
+                            return Err(VfsError::new(Errno::ENOSPC));
+                        }
+                        if n > data.len() - written {
+                            return Err(VfsError::new(Errno::EIO));
+                        }
+                        written += n;
+                        offset = offset.saturating_add(n as u64);
+                    }
+                    Ok(written)
+                };
+                if fast {
+                    op()
+                } else {
+                    self.run_blocking(false, op).await
+                }
+            }
+            MountEntry::Async(vfs) => {
+                let n = vfs
+                    .write_at(inner, offset, data, &self.host_context())
+                    .await?;
+                if n == 0 && total > 0 {
+                    return Err(VfsError::new(Errno::ENOSPC));
+                }
+                if n != total {
+                    return Err(VfsError::new(Errno::EIO));
+                }
+                Ok(n)
+            }
+        }
+    }
+
+    /// Fast inline close for fast sync handles; returns `None` if async/blocking
+    /// close is required.
+    pub(crate) fn try_close_fast(&self, handle: FileHandle) -> Option<VfsResult<()>> {
+        let (backend, inner) = match self.vfs.resolve_handle(handle) {
+            Ok(resolved) => resolved,
+            Err(err) => return Some(Err(err)),
+        };
+        match backend {
+            MountEntry::Sync(vfs) if vfs.is_fast_handle(inner) => {
+                if let Err(err) = self.handles.remove(handle) {
+                    return Some(Err(err));
+                }
+                let _ = self.vfs.take_handle(handle);
+                let _release = FileAdmission(&self.handles);
+                let cancelled = self
+                    .handles
+                    .control
+                    .as_ref()
+                    .is_some_and(|c| c.is_cancelled());
+                Some(if cancelled {
+                    vfs.abort(inner)
+                } else {
+                    vfs.close(inner)
+                })
+            }
+            _ => None,
         }
     }
 
@@ -1019,11 +1175,40 @@ impl AsyncRead for FsStreamReader {
                         this.state = ReaderState::Closed;
                         return Poll::Ready(Ok(()));
                     };
+                    let want = buf.remaining().min(STREAM_CHUNK_BYTES);
+                    let dst = &mut buf.initialize_unfilled()[..want];
+                    if let Some(result) = this.fs.try_read_at_fast(handle, this.offset, dst) {
+                        match result {
+                            Ok(0) => {
+                                if let Some(close_res) = this.fs.try_close_fast(handle) {
+                                    this.handle = None;
+                                    this.state = ReaderState::Closed;
+                                    return Poll::Ready(close_res.map_err(io::Error::other));
+                                }
+                                let fs = this.fs.clone();
+                                this.state = ReaderState::Closing(Box::pin(async move {
+                                    fs.close(handle).await
+                                }));
+                                continue;
+                            }
+                            Ok(n) => {
+                                buf.advance(n);
+                                this.offset = this.offset.saturating_add(n as u64);
+                                return Poll::Ready(Ok(()));
+                            }
+                            Err(err) => {
+                                this.abandon_handle();
+                                return Poll::Ready(Err(io::Error::other(err)));
+                            }
+                        }
+                    }
                     let fs = this.fs.clone();
                     let offset = this.offset;
+                    let mut read_buf = std::mem::take(&mut this.pending);
+                    read_buf.resize(STREAM_CHUNK_BYTES, 0);
+                    this.pending_start = 0;
                     this.state = ReaderState::Reading(Box::pin(async move {
-                        fs.read_at(handle, offset, vec![0; STREAM_CHUNK_BYTES])
-                            .await
+                        fs.read_at(handle, offset, read_buf).await
                     }));
                 }
                 ReaderState::Reading(future) => {

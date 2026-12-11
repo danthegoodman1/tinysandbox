@@ -116,7 +116,7 @@ impl MountedVfs {
 
     pub(crate) fn resolve_path(&self, path: &str) -> VfsResult<Option<ResolvedMount>> {
         let components = normalize_path(path)?;
-        let Some(name) = components.first() else {
+        let Some(&name) = components.first() else {
             return Ok(None);
         };
         let Some(backend) = self.mounts.get(name) else {
@@ -129,7 +129,7 @@ impl MountedVfs {
             format!("/{}", components[1..].join("/"))
         };
         Ok(Some(ResolvedMount {
-            mount: name.clone(),
+            mount: name.to_owned(),
             backend: backend.clone(),
             inner,
             at_mount,

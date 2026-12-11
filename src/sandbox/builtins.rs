@@ -14,14 +14,15 @@
 //! file paths (`ls file///`) are accepted because VFS path normalization
 //! strips them, where POSIX would fail with ENOTDIR.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
-use std::io;
+use std::io::{self, Write as _};
 use std::sync::Arc;
 use std::time::Instant;
 
 use regex::{Captures, Regex, RegexBuilder};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt, BufWriter};
 
 use super::jq_protocol::{
     JqInputSource, JqJsonDepthError, parse_jq_args, validate_jq_json_nesting,
@@ -142,7 +143,7 @@ fn cat_transform(data: &[u8], flags: &CatFlags, state: &mut CatState, out: &mut 
         };
         if numbered {
             state.line += 1;
-            out.extend_from_slice(format!("{:>6}\t", state.line).as_bytes());
+            let _ = write!(out, "{:>6}\t", state.line);
         }
         if flags.show_tabs {
             for &b in content {
@@ -200,32 +201,76 @@ fn cat(ctx: CommandContext) -> CommandFuture {
 
         let mut state = CatState::default();
         let mut exit = 0;
-        for path in paths {
-            if path == "-" {
-                if let Err(err) = cat_stream(&mut stdin, &mut stdout, &flags, &mut state).await {
-                    if report_stream_error(&mut stderr, "cat", &path, err).await {
-                        exit = 1;
-                        continue;
+        if flags.plain() {
+            for path in paths {
+                if path == "-" {
+                    if let Err(err) = cat_stream_plain(&mut stdin, &mut stdout).await {
+                        if report_stream_error(&mut stderr, "cat", &path, err).await {
+                            exit = 1;
+                            continue;
+                        }
+                        return CommandResult::failure();
                     }
-                    return CommandResult::failure();
-                }
-            } else {
-                match fs.stream_reader(&path).await {
-                    Ok(mut reader) => {
-                        if let Err(err) =
-                            cat_stream(&mut reader, &mut stdout, &flags, &mut state).await
-                        {
-                            if report_stream_error(&mut stderr, "cat", &path, err).await {
-                                exit = 1;
-                                continue;
+                } else {
+                    match fs.stream_reader(&path).await {
+                        Ok(mut reader) => {
+                            if let Err(err) = cat_stream_plain(&mut reader, &mut stdout).await {
+                                if report_stream_error(&mut stderr, "cat", &path, err).await {
+                                    exit = 1;
+                                    continue;
+                                }
+                                return CommandResult::failure();
                             }
-                            return CommandResult::failure();
+                        }
+                        Err(err) => {
+                            exit = 1;
+                            write_vfs_error(&mut stderr, "cat", &path, err).await;
                         }
                     }
-                    Err(err) => {
-                        exit = 1;
-                        write_vfs_error(&mut stderr, "cat", &path, err).await;
+                }
+            }
+        } else {
+            let mut stdout = BufWriter::with_capacity(STREAM_CHUNK_BYTES, stdout);
+            for path in paths {
+                if path == "-" {
+                    if let Err(err) =
+                        cat_stream_transformed(&mut stdin, &mut stdout, &flags, &mut state).await
+                    {
+                        let _ = stdout.flush().await;
+                        if report_stream_error(&mut stderr, "cat", &path, err).await {
+                            exit = 1;
+                            continue;
+                        }
+                        return CommandResult::failure();
                     }
+                } else {
+                    match fs.stream_reader(&path).await {
+                        Ok(mut reader) => {
+                            if let Err(err) =
+                                cat_stream_transformed(&mut reader, &mut stdout, &flags, &mut state)
+                                    .await
+                            {
+                                let _ = stdout.flush().await;
+                                if report_stream_error(&mut stderr, "cat", &path, err).await {
+                                    exit = 1;
+                                    continue;
+                                }
+                                return CommandResult::failure();
+                            }
+                        }
+                        Err(err) => {
+                            let _ = stdout.flush().await;
+                            exit = 1;
+                            write_vfs_error(&mut stderr, "cat", &path, err).await;
+                        }
+                    }
+                }
+            }
+            if let Err(err) = stdout.flush().await {
+                if report_stream_error(&mut stderr, "cat", "-", err).await {
+                    exit = 1;
+                } else {
+                    return CommandResult::failure();
                 }
             }
         }
@@ -233,28 +278,29 @@ fn cat(ctx: CommandContext) -> CommandFuture {
     })
 }
 
-async fn cat_stream(
+async fn cat_stream_plain(reader: &mut BoxAsyncRead, stdout: &mut BoxAsyncWrite) -> io::Result<()> {
+    let mut buf = vec![0; STREAM_CHUNK_BYTES];
+    loop {
+        tokio::task::yield_now().await;
+        let n = reader.read(&mut buf).await?;
+        if n == 0 {
+            return Ok(());
+        }
+        stdout.write_all(&buf[..n]).await?;
+    }
+}
+
+async fn cat_stream_transformed<W: AsyncWrite + Unpin>(
     reader: &mut BoxAsyncRead,
-    stdout: &mut BoxAsyncWrite,
+    stdout: &mut W,
     flags: &CatFlags,
     state: &mut CatState,
 ) -> io::Result<()> {
-    let mut buf = vec![0; 64 * 1024];
-    if flags.plain() {
-        loop {
-            tokio::task::yield_now().await;
-            let n = reader.read(&mut buf).await?;
-            if n == 0 {
-                return Ok(());
-            }
-            stdout.write_all(&buf[..n]).await?;
-        }
-    }
-
     let mut pending = LineBuffer::default();
-    while let Some(line) = read_line(reader, &mut pending).await? {
-        let mut out = Vec::new();
-        cat_transform(&line, flags, state, &mut out);
+    let mut out = Vec::new();
+    while let Some(line) = pending.next_line(reader).await? {
+        out.clear();
+        cat_transform(line, flags, state, &mut out);
         stdout.write_all(&out).await?;
     }
     Ok(())
@@ -463,7 +509,7 @@ fn ls(ctx: CommandContext) -> CommandFuture {
         let CommandContext {
             args,
             fs,
-            mut stdout,
+            stdout,
             mut stderr,
             ..
         } = ctx;
@@ -487,6 +533,7 @@ fn ls(ctx: CommandContext) -> CommandFuture {
             paths.push(".".to_owned());
         }
 
+        let mut stdout = BufWriter::with_capacity(STREAM_CHUNK_BYTES, stdout);
         let multiple = paths.len() > 1;
         let mut exit = 0;
         for (index, path) in paths.iter().enumerate() {
@@ -496,7 +543,8 @@ fn ls(ctx: CommandContext) -> CommandFuture {
                         if index > 0 {
                             let _ = stdout.write_all(b"\n").await;
                         }
-                        let _ = stdout.write_all(format!("{path}:\n").as_bytes()).await;
+                        let _ = stdout.write_all(path.as_bytes()).await;
+                        let _ = stdout.write_all(b":\n").await;
                     }
                     match list_dir(&fs, path, all).await {
                         Ok(entries) => {
@@ -505,6 +553,7 @@ fn ls(ctx: CommandContext) -> CommandFuture {
                             }
                         }
                         Err(err) => {
+                            let _ = stdout.flush().await;
                             exit = 1;
                             write_vfs_error(&mut stderr, "ls", path, err).await;
                         }
@@ -515,11 +564,13 @@ fn ls(ctx: CommandContext) -> CommandFuture {
                     write_ls_entry(&mut stdout, &name, metadata, long).await;
                 }
                 Err(err) => {
+                    let _ = stdout.flush().await;
                     exit = 2;
                     write_vfs_error(&mut stderr, "ls", path, err).await;
                 }
             }
         }
+        let _ = stdout.flush().await;
         CommandResult::new(exit)
     })
 }
@@ -721,7 +772,7 @@ fn grep(ctx: CommandContext) -> CommandFuture {
             args,
             fs,
             mut stdin,
-            mut stdout,
+            stdout,
             mut stderr,
             ..
         } = ctx;
@@ -766,6 +817,7 @@ fn grep(ctx: CommandContext) -> CommandFuture {
                 return CommandResult::new(2);
             }
         };
+        let mut stdout = BufWriter::with_capacity(STREAM_CHUNK_BYTES, stdout);
         let show_path = flags.recursive || positional.len() > 1;
         let mut had_error = false;
         let mut matched_any = false;
@@ -773,6 +825,7 @@ fn grep(ctx: CommandContext) -> CommandFuture {
             match grep_reader(&mut stdout, &mut stdin, "", &regex, flags, false).await {
                 Ok(matched) => matched_any |= matched,
                 Err(err) => {
+                    let _ = stdout.flush().await;
                     if report_stream_error(&mut stderr, "grep", "-", err).await {
                         return CommandResult::new(2);
                     }
@@ -786,6 +839,7 @@ fn grep(ctx: CommandContext) -> CommandFuture {
                     Ok(path) => path,
                     Err(GrepInputError::Cancelled) => return CommandResult::new(124),
                     Err(GrepInputError::Failed(path, err)) => {
+                        let _ = stdout.flush().await;
                         had_error = true;
                         write_vfs_error(&mut stderr, "grep", &path, err).await;
                         continue;
@@ -813,6 +867,7 @@ fn grep(ctx: CommandContext) -> CommandFuture {
                 match result {
                     Ok(matched) => matched_any |= matched,
                     Err(Ok(err)) => {
+                        let _ = stdout.flush().await;
                         if report_stream_error(&mut stderr, "grep", &path, err).await {
                             had_error = true;
                             continue;
@@ -820,10 +875,18 @@ fn grep(ctx: CommandContext) -> CommandFuture {
                         return CommandResult::failure();
                     }
                     Err(Err(err)) => {
+                        let _ = stdout.flush().await;
                         had_error = true;
                         write_vfs_error(&mut stderr, "grep", &path, err).await;
                     }
                 }
+            }
+        }
+        if let Err(err) = stdout.flush().await {
+            if report_stream_error(&mut stderr, "grep", "-", err).await {
+                had_error = true;
+            } else {
+                return CommandResult::failure();
             }
         }
         CommandResult::new(if had_error {
@@ -851,7 +914,7 @@ fn sort(ctx: CommandContext) -> CommandFuture {
             fs,
             limits,
             mut stdin,
-            mut stdout,
+            stdout,
             mut stderr,
             ..
         } = ctx;
@@ -920,6 +983,7 @@ fn sort(ctx: CommandContext) -> CommandFuture {
         if reverse {
             lines.reverse();
         }
+        let mut stdout = BufWriter::with_capacity(STREAM_CHUNK_BYTES, stdout);
         for (index, line) in lines.into_iter().enumerate() {
             if index.is_multiple_of(1024) && fs.checkpoint().await.is_err() {
                 return CommandResult::new(124);
@@ -929,6 +993,9 @@ fn sort(ctx: CommandContext) -> CommandFuture {
             {
                 return CommandResult::failure();
             }
+        }
+        if stdout.flush().await.is_err() {
+            return CommandResult::failure();
         }
         CommandResult::success()
     })
@@ -940,7 +1007,7 @@ fn uniq(ctx: CommandContext) -> CommandFuture {
             args,
             fs,
             mut stdin,
-            mut stdout,
+            stdout,
             mut stderr,
             ..
         } = ctx;
@@ -963,6 +1030,7 @@ fn uniq(ctx: CommandContext) -> CommandFuture {
             let _ = stderr.write_all(b"uniq: extra operand\n").await;
             return CommandResult::new(1);
         }
+        let mut stdout = BufWriter::with_capacity(STREAM_CHUNK_BYTES, stdout);
         let result = if files.is_empty() || files[0] == "-" {
             uniq_reader(&mut stdin, &mut stdout, count, repeated, unique_only)
                 .await
@@ -978,6 +1046,7 @@ fn uniq(ctx: CommandContext) -> CommandFuture {
             }
         };
         if let Err(err) = result {
+            let _ = stdout.flush().await;
             let path = files.first().map_or("-", String::as_str);
             match err {
                 Ok(err) => {
@@ -986,6 +1055,13 @@ fn uniq(ctx: CommandContext) -> CommandFuture {
                     }
                 }
                 Err(err) => write_vfs_error(&mut stderr, "uniq", path, err).await,
+            }
+            return CommandResult::new(1);
+        }
+        if let Err(err) = stdout.flush().await {
+            let path = files.first().map_or("-", String::as_str);
+            if !report_stream_error(&mut stderr, "uniq", path, err).await {
+                return CommandResult::failure();
             }
             return CommandResult::new(1);
         }
@@ -1115,7 +1191,7 @@ fn sed(ctx: CommandContext) -> CommandFuture {
             args,
             fs,
             mut stdin,
-            mut stdout,
+            stdout,
             mut stderr,
             ..
         } = ctx;
@@ -1150,9 +1226,11 @@ fn sed(ctx: CommandContext) -> CommandFuture {
                 .await;
             return CommandResult::new(1);
         }
+        let mut stdout = BufWriter::with_capacity(STREAM_CHUNK_BYTES, stdout);
         let files = args[1..].to_vec();
         if files.is_empty() {
             if let Err(err) = sed_reader(&mut stdin, &mut stdout, &regex, &sub).await {
+                let _ = stdout.flush().await;
                 if report_stream_error(&mut stderr, "sed", "-", err).await {
                     return CommandResult::new(2);
                 }
@@ -1173,6 +1251,7 @@ fn sed(ctx: CommandContext) -> CommandFuture {
                     }
                 };
                 if let Err(err) = result {
+                    let _ = stdout.flush().await;
                     match err {
                         Ok(err) => {
                             if !report_stream_error(&mut stderr, "sed", &file, err).await {
@@ -1184,6 +1263,12 @@ fn sed(ctx: CommandContext) -> CommandFuture {
                     return CommandResult::new(2);
                 }
             }
+        }
+        if let Err(err) = stdout.flush().await {
+            if report_stream_error(&mut stderr, "sed", "-", err).await {
+                return CommandResult::new(2);
+            }
+            return CommandResult::failure();
         }
         CommandResult::success()
     })
@@ -1234,7 +1319,7 @@ async fn head_tail(ctx: CommandContext, head_mode: bool) -> CommandResult {
         fs,
         limits,
         mut stdin,
-        mut stdout,
+        stdout,
         mut stderr,
         ..
     } = ctx;
@@ -1275,6 +1360,7 @@ async fn head_tail(ctx: CommandContext, head_mode: bool) -> CommandResult {
         }
         i += 1;
     }
+    let mut stdout = BufWriter::with_capacity(STREAM_CHUNK_BYTES, stdout);
     let show_headers = verbose || files.len() > 1;
     let settings = HeadTailSettings {
         count: n,
@@ -1292,6 +1378,7 @@ async fn head_tail(ctx: CommandContext, head_mode: bool) -> CommandResult {
         )
         .await
         {
+            let _ = stdout.flush().await;
             if report_stream_error(&mut stderr, cmd, "-", err).await {
                 return CommandResult::new(1);
             }
@@ -1315,12 +1402,14 @@ async fn head_tail(ctx: CommandContext, head_mode: bool) -> CommandResult {
                         .await
                     }
                     Err(err) => {
+                        let _ = stdout.flush().await;
                         write_vfs_error(&mut stderr, cmd, file, err).await;
                         return CommandResult::new(1);
                     }
                 }
             };
             if let Err(err) = result {
+                let _ = stdout.flush().await;
                 if report_stream_error(&mut stderr, cmd, file, err).await {
                     return CommandResult::new(1);
                 }
@@ -1328,12 +1417,18 @@ async fn head_tail(ctx: CommandContext, head_mode: bool) -> CommandResult {
             }
         }
     }
+    if let Err(err) = stdout.flush().await {
+        if report_stream_error(&mut stderr, cmd, "-", err).await {
+            return CommandResult::new(1);
+        }
+        return CommandResult::failure();
+    }
     CommandResult::success()
 }
 
-async fn head_tail_reader(
+async fn head_tail_reader<W: AsyncWrite + Unpin>(
     reader: &mut BoxAsyncRead,
-    stdout: &mut BoxAsyncWrite,
+    stdout: &mut W,
     label: &str,
     show_header: bool,
     settings: HeadTailSettings,
@@ -1348,25 +1443,25 @@ async fn head_tail_reader(
         if index > 0 {
             stdout.write_all(b"\n").await?;
         }
-        stdout
-            .write_all(format!("==> {label} <==\n").as_bytes())
-            .await?;
+        stdout.write_all(b"==> ").await?;
+        stdout.write_all(label.as_bytes()).await?;
+        stdout.write_all(b" <==\n").await?;
     }
 
     let mut pending = LineBuffer::default();
     match count {
         TailCount::Last(limit) if head_mode => {
             for _ in 0..limit {
-                let Some(line) = read_line(reader, &mut pending).await? else {
+                let Some(line) = pending.next_line(reader).await? else {
                     break;
                 };
-                stdout.write_all(&line).await?;
+                stdout.write_all(line).await?;
             }
         }
         TailCount::Last(limit) => {
             let mut window = VecDeque::new();
             let mut retained_lines = 0usize;
-            while let Some(line) = read_line(reader, &mut pending).await? {
+            while let Some(line) = pending.next_line(reader).await? {
                 if limit > 0 {
                     if retained_lines == limit {
                         while let Some(byte) = window.pop_front() {
@@ -1382,7 +1477,7 @@ async fn head_tail_reader(
                             "retained input too large for tinysandbox tail",
                         ));
                     }
-                    window.extend(line);
+                    window.extend(line.iter().copied());
                     retained_lines += 1;
                 }
             }
@@ -1392,9 +1487,9 @@ async fn head_tail_reader(
         }
         TailCount::From(start) => {
             let mut line_no = 1_usize;
-            while let Some(line) = read_line(reader, &mut pending).await? {
+            while let Some(line) = pending.next_line(reader).await? {
                 if line_no >= start {
-                    stdout.write_all(&line).await?;
+                    stdout.write_all(line).await?;
                 }
                 line_no += 1;
             }
@@ -1598,18 +1693,28 @@ async fn write_jq_input_error(stderr: &mut BoxAsyncWrite, err: JqInputError) {
     }
 }
 
-async fn write_ls_entry(stdout: &mut BoxAsyncWrite, name: &str, metadata: Metadata, long: bool) {
+async fn write_ls_entry<W: AsyncWrite + Unpin>(
+    stdout: &mut W,
+    name: &str,
+    metadata: Metadata,
+    long: bool,
+) {
     if long {
         let mode = if metadata.file_type == FileType::Directory {
             "drwxr-xr-x"
         } else {
             "-rw-r--r--"
         };
-        let _ = stdout
-            .write_all(format!("{mode} 1 0 0 {:>6} Jan  1 00:00 {name}\n", metadata.len).as_bytes())
-            .await;
+        let mut prefix = [0_u8; 64];
+        let mut cursor = io::Cursor::new(&mut prefix[..]);
+        let _ = write!(cursor, "{mode} 1 0 0 {:>6} Jan  1 00:00 ", metadata.len);
+        let len = cursor.position() as usize;
+        let _ = stdout.write_all(&prefix[..len]).await;
+        let _ = stdout.write_all(name.as_bytes()).await;
+        let _ = stdout.write_all(b"\n").await;
     } else {
-        let _ = stdout.write_all(format!("{name}\n").as_bytes()).await;
+        let _ = stdout.write_all(name.as_bytes()).await;
+        let _ = stdout.write_all(b"\n").await;
     }
 }
 
@@ -1887,8 +1992,24 @@ impl GrepInputs {
     }
 }
 
-async fn grep_reader(
-    stdout: &mut BoxAsyncWrite,
+async fn write_usize<W: AsyncWrite + Unpin>(
+    stdout: &mut W,
+    value: usize,
+    suffix: &[u8],
+) -> io::Result<()> {
+    let mut buf = [0_u8; 32];
+    let mut cursor = io::Cursor::new(&mut buf[..]);
+    let _ = write!(cursor, "{value}");
+    let len = cursor.position() as usize;
+    stdout.write_all(&buf[..len]).await?;
+    if !suffix.is_empty() {
+        stdout.write_all(suffix).await?;
+    }
+    Ok(())
+}
+
+async fn grep_reader<W: AsyncWrite + Unpin>(
+    stdout: &mut W,
     reader: &mut BoxAsyncRead,
     path: &str,
     regex: &Regex,
@@ -1898,9 +2019,9 @@ async fn grep_reader(
     let mut pending = LineBuffer::default();
     let mut matched = 0_usize;
     let mut line_no = 0_usize;
-    while let Some(line) = read_line(reader, &mut pending).await? {
+    while let Some(line) = pending.next_line(reader).await? {
         line_no += 1;
-        let line = line_text_lossy(&line);
+        let line = line_text_lossy(line);
         let is_match = regex.is_match(&line) ^ flags.invert;
         if !is_match {
             continue;
@@ -1910,18 +2031,21 @@ async fn grep_reader(
             continue;
         }
         if show_path {
-            stdout.write_all(format!("{path}:").as_bytes()).await?;
+            stdout.write_all(path.as_bytes()).await?;
+            stdout.write_all(b":").await?;
         }
         if flags.line_numbers {
-            stdout.write_all(format!("{line_no}:").as_bytes()).await?;
+            write_usize(stdout, line_no, b":").await?;
         }
-        stdout.write_all(format!("{line}\n").as_bytes()).await?;
+        stdout.write_all(line.as_bytes()).await?;
+        stdout.write_all(b"\n").await?;
     }
     if flags.count {
         if show_path {
-            stdout.write_all(format!("{path}:").as_bytes()).await?;
+            stdout.write_all(path.as_bytes()).await?;
+            stdout.write_all(b":").await?;
         }
-        stdout.write_all(format!("{matched}\n").as_bytes()).await?;
+        write_usize(stdout, matched, b"\n").await?;
     }
     Ok(matched > 0)
 }
@@ -2006,57 +2130,74 @@ struct LineBuffer {
     eof: bool,
 }
 
-async fn read_line(
-    reader: &mut BoxAsyncRead,
-    pending: &mut LineBuffer,
-) -> io::Result<Option<Vec<u8>>> {
-    loop {
-        if let Some(pos) = pending.bytes[pending.scanned..]
-            .iter()
-            .position(|byte| *byte == b'\n')
-        {
-            let end = pending.scanned + pos + 1;
-            if end - pending.start > MAX_STREAM_LINE_BYTES {
+impl LineBuffer {
+    async fn next_line(&mut self, reader: &mut BoxAsyncRead) -> io::Result<Option<&[u8]>> {
+        loop {
+            if let Some(pos) = self.bytes[self.scanned..]
+                .iter()
+                .position(|&byte| byte == b'\n')
+            {
+                let end = self.scanned + pos + 1;
+                if end - self.start > MAX_STREAM_LINE_BYTES {
+                    return Err(line_too_long_error());
+                }
+                let start = self.start;
+                self.start = end;
+                self.scanned = end;
+                return Ok(Some(&self.bytes[start..end]));
+            }
+            self.scanned = self.bytes.len();
+            if self.bytes.len() - self.start > MAX_STREAM_LINE_BYTES {
                 return Err(line_too_long_error());
             }
-            let line = pending.bytes[pending.start..end].to_vec();
-            pending.start = end;
-            pending.scanned = end;
-            return Ok(Some(line));
-        }
-        pending.scanned = pending.bytes.len();
-        if pending.bytes.len() - pending.start > MAX_STREAM_LINE_BYTES {
-            return Err(line_too_long_error());
-        }
-        if pending.eof {
-            if pending.start == pending.bytes.len() {
-                return Ok(None);
+            if self.eof {
+                if self.start == self.bytes.len() {
+                    return Ok(None);
+                }
+                let start = self.start;
+                self.start = self.bytes.len();
+                return Ok(Some(&self.bytes[start..]));
             }
-            let line = pending.bytes[pending.start..].to_vec();
-            pending.start = pending.bytes.len();
-            return Ok(Some(line));
-        }
 
-        // Avoid shifting the unread suffix for every short line. A buffer is
-        // compacted only when another read is required; long lines are scanned
-        // incrementally instead of rescanning their entire prefix each time.
-        if pending.start > 0 {
-            pending.bytes.drain(..pending.start);
-            pending.scanned -= pending.start;
-            pending.start = 0;
+            // Avoid shifting the unread suffix for every short line. Compact
+            // in-place only when another read is required, preserving Vec
+            // capacity; long lines are scanned incrementally instead of
+            // rescanning their entire prefix each time.
+            if self.start > 0 {
+                let unread = self.bytes.len() - self.start;
+                if unread > 0 {
+                    self.bytes.copy_within(self.start.., 0);
+                }
+                self.bytes.truncate(unread);
+                self.scanned -= self.start;
+                self.start = 0;
+            }
+            let old_len = self.bytes.len();
+            let chunk =
+                STREAM_CHUNK_BYTES.min((MAX_STREAM_LINE_BYTES + 1).saturating_sub(old_len).max(1));
+            self.bytes.resize(old_len + chunk, 0);
+            tokio::task::yield_now().await;
+            match reader.read(&mut self.bytes[old_len..]).await {
+                Ok(0) => {
+                    self.bytes.truncate(old_len);
+                    self.eof = true;
+                }
+                Ok(n) => {
+                    self.bytes.truncate(old_len + n);
+                }
+                Err(err) => {
+                    self.bytes.truncate(old_len);
+                    return Err(err);
+                }
+            }
         }
-        let mut buf = [0_u8; 8192];
-        tokio::task::yield_now().await;
-        let n = reader.read(&mut buf).await?;
-        pending.eof = n == 0;
-        pending.bytes.extend_from_slice(&buf[..n]);
     }
 }
 
-fn line_text_lossy(line: &[u8]) -> String {
-    let text = String::from_utf8_lossy(line);
-    let body = text.strip_suffix('\n').unwrap_or(&text);
-    body.strip_suffix('\r').unwrap_or(body).to_owned()
+fn line_text_lossy(line: &[u8]) -> Cow<'_, str> {
+    let body = line.strip_suffix(b"\n").unwrap_or(line);
+    let body = body.strip_suffix(b"\r").unwrap_or(body);
+    String::from_utf8_lossy(body)
 }
 
 async fn counts_reader(reader: &mut BoxAsyncRead) -> io::Result<Counts> {
@@ -2085,15 +2226,15 @@ async fn counts_reader(reader: &mut BoxAsyncRead) -> io::Result<Counts> {
     }
 }
 
-async fn sed_reader(
+async fn sed_reader<W: AsyncWrite + Unpin>(
     reader: &mut BoxAsyncRead,
-    stdout: &mut BoxAsyncWrite,
+    stdout: &mut W,
     regex: &Regex,
     sub: &SedSubstitution,
 ) -> io::Result<()> {
     let mut pending = LineBuffer::default();
-    while let Some(line) = read_line(reader, &mut pending).await? {
-        let text = String::from_utf8_lossy(&line);
+    while let Some(line) = pending.next_line(reader).await? {
+        let text = String::from_utf8_lossy(line);
         let (body, ending) = text
             .strip_suffix('\n')
             .map_or((text.as_ref(), ""), |body| (body, "\n"));
@@ -2111,32 +2252,36 @@ async fn sed_reader(
             }
         }
         write_sed_piece(stdout, &body.as_bytes()[copied..]).await?;
-        stdout.write_all(ending.as_bytes()).await?;
+        if !ending.is_empty() {
+            stdout.write_all(ending.as_bytes()).await?;
+        }
     }
     Ok(())
 }
 
-async fn uniq_reader(
+async fn uniq_reader<W: AsyncWrite + Unpin>(
     reader: &mut BoxAsyncRead,
-    stdout: &mut BoxAsyncWrite,
+    stdout: &mut W,
     count: bool,
     repeated: bool,
     unique_only: bool,
 ) -> io::Result<()> {
     let mut pending = LineBuffer::default();
     let mut current: Option<(String, usize)> = None;
-    while let Some(line) = read_line(reader, &mut pending).await? {
-        let line = line_text_lossy(&line);
-        if let Some((last, n)) = &mut current
-            && *last == line
-        {
-            *n += 1;
-            continue;
+    while let Some(line) = pending.next_line(reader).await? {
+        let line = line_text_lossy(line);
+        if let Some((last, n)) = &mut current {
+            if last.as_str() == line.as_ref() {
+                *n += 1;
+                continue;
+            }
+            write_uniq_line(stdout, last, *n, count, repeated, unique_only).await?;
+            last.clear();
+            last.push_str(&line);
+            *n = 1;
+        } else {
+            current = Some((line.into_owned(), 1));
         }
-        if let Some((line, n)) = current.take() {
-            write_uniq_line(stdout, &line, n, count, repeated, unique_only).await?;
-        }
-        current = Some((line, 1));
     }
     if let Some((line, n)) = current {
         write_uniq_line(stdout, &line, n, count, repeated, unique_only).await?;
@@ -2144,8 +2289,8 @@ async fn uniq_reader(
     Ok(())
 }
 
-async fn write_uniq_line(
-    stdout: &mut BoxAsyncWrite,
+async fn write_uniq_line<W: AsyncWrite + Unpin>(
+    stdout: &mut W,
     line: &str,
     n: usize,
     count: bool,
@@ -2159,12 +2304,14 @@ async fn write_uniq_line(
         return Ok(());
     }
     if count {
-        stdout
-            .write_all(format!("{n:>7} {line}\n").as_bytes())
-            .await
-    } else {
-        stdout.write_all(format!("{line}\n").as_bytes()).await
+        let mut prefix = [0_u8; 32];
+        let mut cursor = io::Cursor::new(&mut prefix[..]);
+        let _ = write!(cursor, "{n:>7} ");
+        let len = cursor.position() as usize;
+        stdout.write_all(&prefix[..len]).await?;
     }
+    stdout.write_all(line.as_bytes()).await?;
+    stdout.write_all(b"\n").await
 }
 
 async fn write_counts(
@@ -2396,16 +2543,18 @@ fn split_sed_parts(input: &str, delimiter: char) -> Option<(String, String, Stri
 
 // Stream replacement segments rather than allocating match_count × replacement
 // bytes (or capture_length × ampersand_count) into one expanded line.
-async fn write_sed_piece(stdout: &mut BoxAsyncWrite, bytes: &[u8]) -> io::Result<()> {
-    for chunk in bytes.chunks(STREAM_CHUNK_BYTES) {
-        tokio::task::yield_now().await;
+async fn write_sed_piece<W: AsyncWrite + Unpin>(stdout: &mut W, bytes: &[u8]) -> io::Result<()> {
+    for (index, chunk) in bytes.chunks(STREAM_CHUNK_BYTES).enumerate() {
+        if index > 0 {
+            tokio::task::yield_now().await;
+        }
         stdout.write_all(chunk).await?;
     }
     Ok(())
 }
 
-async fn write_sed_replacement(
-    stdout: &mut BoxAsyncWrite,
+async fn write_sed_replacement<W: AsyncWrite + Unpin>(
+    stdout: &mut W,
     replacement: &str,
     captures: &Captures<'_>,
 ) -> io::Result<()> {

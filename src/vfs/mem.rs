@@ -639,29 +639,14 @@ fn node_kind(node: &Node) -> NodeKind {
     }
 }
 
-fn get_node<'a>(root: &'a Node, path: &[String]) -> VfsResult<&'a Node> {
-    let mut current = root;
-
-    for component in path {
-        current = match current {
-            Node::File(_) => return Err(VfsError::new(Errno::ENOTDIR)),
-            Node::Directory(entries) => {
-                entries.get(component).ok_or(VfsError::new(Errno::ENOENT))?
-            }
-        };
-    }
-
-    Ok(current)
-}
-
-fn get_node_mut<'a>(root: &'a mut Node, path: &[String]) -> VfsResult<&'a mut Node> {
+fn get_node<'a>(root: &'a Node, path: &[&str]) -> VfsResult<&'a Node> {
     let mut current = root;
 
     for component in path {
         current = match current {
             Node::File(_) => return Err(VfsError::new(Errno::ENOTDIR)),
             Node::Directory(entries) => entries
-                .get_mut(component)
+                .get(*component)
                 .ok_or(VfsError::new(Errno::ENOENT))?,
         };
     }
@@ -669,11 +654,26 @@ fn get_node_mut<'a>(root: &'a mut Node, path: &[String]) -> VfsResult<&'a mut No
     Ok(current)
 }
 
-fn parent_dir_mut<'a>(
+fn get_node_mut<'a>(root: &'a mut Node, path: &[&str]) -> VfsResult<&'a mut Node> {
+    let mut current = root;
+
+    for component in path {
+        current = match current {
+            Node::File(_) => return Err(VfsError::new(Errno::ENOTDIR)),
+            Node::Directory(entries) => entries
+                .get_mut(*component)
+                .ok_or(VfsError::new(Errno::ENOENT))?,
+        };
+    }
+
+    Ok(current)
+}
+
+fn parent_dir_mut<'a, 'p>(
     root: &'a mut Node,
-    path: &'a [String],
-) -> VfsResult<(&'a mut Directory, &'a str)> {
-    let Some((name, parent_path)) = path.split_last() else {
+    path: &[&'p str],
+) -> VfsResult<(&'a mut Directory, &'p str)> {
+    let Some((&name, parent_path)) = path.split_last() else {
         return Err(VfsError::new(Errno::EINVAL));
     };
 
@@ -683,7 +683,7 @@ fn parent_dir_mut<'a>(
     }
 }
 
-fn ensure_parent_is_dir(root: &Node, path: &[String]) -> VfsResult<()> {
+fn ensure_parent_is_dir(root: &Node, path: &[&str]) -> VfsResult<()> {
     let Some((_name, parent_path)) = path.split_last() else {
         return Err(VfsError::new(Errno::EINVAL));
     };
@@ -805,7 +805,7 @@ fn release_file_if_unreferenced(state: &mut State, inode: Inode) -> VfsResult<()
     Ok(())
 }
 
-fn has_prefix(path: &[String], prefix: &[String]) -> bool {
+fn has_prefix(path: &[&str], prefix: &[&str]) -> bool {
     path.len() >= prefix.len() && path[..prefix.len()] == *prefix
 }
 

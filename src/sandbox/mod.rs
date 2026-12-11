@@ -57,7 +57,7 @@ use crate::shell::{
 use crate::vfs::mount::validate_mount_name;
 use crate::vfs::{
     AsyncVfs, Errno, FileType, InMemoryVfs, Metadata, MountEntry, MountedVfs, Vfs, VfsError,
-    VfsStats,
+    VfsResult, VfsStats,
 };
 
 pub use command::{
@@ -601,46 +601,19 @@ impl Sandbox {
         if let Some(RegisteredCommand::Shell(builtin)) = self.commands.get(&command_name) {
             let mut status = run_shell_builtin_stage(*builtin, &args, shell_ctx).await;
             close_stdin_redirect(&fs, redirects.stdin.take()).await;
-            let Some((mut stdout, stdout_sinks, _)) = writer_for_destination_or_report(
-                &command_name,
-                &fs,
-                &redirects.stdout,
-                &exec.stdout,
-                &exec.stderr,
-                None,
-            )
-            .await
-            else {
-                let _ = finish_redirects(&redirects).await;
-                return 1;
-            };
-            let Some((mut stderr, stderr_sinks, _)) = writer_for_destination_or_report(
-                &command_name,
-                &fs,
-                &redirects.stderr,
-                &exec.stdout,
-                &exec.stderr,
-                None,
-            )
-            .await
-            else {
-                drop(stdout);
-                drain_file_sinks(stdout_sinks).await;
-                let _ = finish_redirects(&redirects).await;
-                return 1;
-            };
+            let StageWriters {
+                mut stdout,
+                mut stderr,
+                sinks,
+                ..
+            } = prepare_stage_writers(&redirects, &exec.stdout, &exec.stderr, None);
             let _ = stdout.write_all(&special_stdout).await;
             let _ = stderr.write_all(&special_stderr).await;
             drop(stdout);
             drop(stderr);
-            for sink in dedup_file_sinks(stdout_sinks, stderr_sinks) {
-                if let Err((path, err)) = await_file_sink(sink).await {
-                    exec.write_stderr(
-                        format!("{command_name}: {path}: {}\n", errno_message(err.errno()))
-                            .as_bytes(),
-                    );
-                    status = 1;
-                }
+            for error in finish_file_sinks(&command_name, sinks).await {
+                exec.write_stderr(error.as_bytes());
+                status = 1;
             }
             exec.timings.push(CommandTiming {
                 name: command_name,
@@ -660,74 +633,35 @@ impl Sandbox {
                 return 1;
             }
         };
-        let Some((stdout, stdout_sinks, _)) = writer_for_destination_or_report(
-            &command_name,
-            &fs,
-            &redirects.stdout,
-            &exec.stdout,
-            &exec.stderr,
-            None,
-        )
-        .await
-        else {
-            let _ = finish_redirects(&redirects).await;
-            return 1;
-        };
-        let Some((stderr, stderr_sinks, _)) = writer_for_destination_or_report(
-            &command_name,
-            &fs,
-            &redirects.stderr,
-            &exec.stdout,
-            &exec.stderr,
-            None,
-        )
-        .await
-        else {
-            drop(stdout);
-            drain_file_sinks(stdout_sinks).await;
-            let _ = finish_redirects(&redirects).await;
-            return 1;
-        };
-
-        let result = run_registered_stage(
-            PreparedStage {
-                name: command_name.clone(),
-                args,
-                env: command_env,
-                last_status: exec.last_status,
-                cwd: session.cwd.clone(),
-                fs: fs.clone(),
-                command: self.commands.get(&command_name).cloned(),
-                redirects,
-                limits: self.limits,
-                commands: Arc::clone(&self.command_names),
-                #[cfg(feature = "js")]
-                js_globals: self.js_globals_snapshot(),
-                #[cfg(feature = "js")]
-                js_fetch: self.fetch.clone(),
-                #[cfg(feature = "js")]
-                js_prelude: Arc::clone(&self.js_prelude),
-                counts_command: true,
-                kind: StageKind::Command,
-            },
-            stdin,
+        let StageWriters {
             stdout,
             stderr,
-        )
-        .await;
+            sinks,
+            ..
+        } = prepare_stage_writers(&redirects, &exec.stdout, &exec.stderr, None);
+
+        let stage = self.build_prepared_stage(
+            command_name.clone(),
+            args,
+            command_env,
+            exec.last_status,
+            session.cwd.clone(),
+            fs,
+            self.commands.get(&command_name).cloned(),
+            redirects,
+            true,
+            StageKind::Command,
+        );
+        let result = run_registered_stage(stage, stdin, stdout, stderr).await;
         if let Some(bytes) = result.peak_wasm_memory_bytes {
             exec.record_peak_wasm_memory(bytes);
         }
         let mut status = result.exit_code;
         let duration = started.elapsed();
 
-        for sink in dedup_file_sinks(stdout_sinks, stderr_sinks) {
-            if let Err((path, err)) = await_file_sink(sink).await {
-                exec.write_stderr(
-                    format!("{command_name}: {path}: {}\n", errno_message(err.errno())).as_bytes(),
-                );
-                status = 1;
-            }
+        for error in finish_file_sinks(&command_name, sinks).await {
+            exec.write_stderr(error.as_bytes());
+            status = 1;
         }
 
         exec.timings.push(CommandTiming {
@@ -736,6 +670,42 @@ impl Sandbox {
             exit_code: status,
         });
         status
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_prepared_stage(
+        &self,
+        name: String,
+        args: Vec<String>,
+        env: BTreeMap<String, String>,
+        last_status: i32,
+        cwd: String,
+        fs: Fs,
+        command: Option<RegisteredCommand>,
+        redirects: PreparedRedirects,
+        counts_command: bool,
+        kind: StageKind,
+    ) -> PreparedStage {
+        PreparedStage {
+            name,
+            args,
+            env,
+            last_status,
+            cwd,
+            fs,
+            command,
+            redirects,
+            limits: self.limits,
+            commands: Arc::clone(&self.command_names),
+            #[cfg(feature = "js")]
+            js_globals: self.js_globals_snapshot(),
+            #[cfg(feature = "js")]
+            js_fetch: self.fetch.clone(),
+            #[cfg(feature = "js")]
+            js_prelude: Arc::clone(&self.js_prelude),
+            counts_command,
+            kind,
+        }
     }
 
     async fn prepare_stage(
@@ -767,28 +737,19 @@ impl Sandbox {
         let redirects = match prepare_redirects(simple, targets, &fs).await {
             Ok(redirects) => redirects,
             Err((path, err)) => {
-                return PreparedStage {
-                    name: name.clone(),
-                    args: Vec::new(),
+                let message = format!("{name}: {path}: {}\n", errno_message(err.errno()));
+                return self.build_prepared_stage(
+                    name,
+                    Vec::new(),
                     env,
-                    last_status: exec.last_status,
-                    cwd: session.cwd.clone(),
+                    exec.last_status,
+                    session.cwd.clone(),
                     fs,
-                    command: None,
-                    redirects: PreparedRedirects::default(),
-                    limits: self.limits,
-                    commands: Arc::clone(&self.command_names),
-                    #[cfg(feature = "js")]
-                    js_globals: self.js_globals_snapshot(),
-                    #[cfg(feature = "js")]
-                    js_fetch: self.fetch.clone(),
-                    #[cfg(feature = "js")]
-                    js_prelude: Arc::clone(&self.js_prelude),
-                    counts_command: !words.is_empty(),
-                    kind: StageKind::Failed {
-                        message: format!("{name}: {path}: {}\n", errno_message(err.errno())),
-                    },
-                };
+                    None,
+                    PreparedRedirects::default(),
+                    !words.is_empty(),
+                    StageKind::Failed { message },
+                );
             }
         };
 
@@ -798,26 +759,20 @@ impl Sandbox {
             StageKind::Command
         };
         let args = words.get(1..).unwrap_or_default().to_vec();
-        PreparedStage {
-            name: name.clone(),
+        let command = self.commands.get(&name).cloned();
+        let counts_command = matches!(kind, StageKind::Command);
+        self.build_prepared_stage(
+            name,
             args,
             env,
-            last_status: exec.last_status,
-            cwd: session.cwd.clone(),
+            exec.last_status,
+            session.cwd.clone(),
             fs,
-            command: self.commands.get(&name).cloned(),
+            command,
             redirects,
-            limits: self.limits,
-            commands: Arc::clone(&self.command_names),
-            #[cfg(feature = "js")]
-            js_globals: self.js_globals_snapshot(),
-            #[cfg(feature = "js")]
-            js_fetch: self.fetch.clone(),
-            #[cfg(feature = "js")]
-            js_prelude: Arc::clone(&self.js_prelude),
-            counts_command: matches!(kind, StageKind::Command),
+            counts_command,
             kind,
-        }
+        )
     }
 
     async fn run_pipeline_stages(&self, stages: Vec<PreparedStage>, exec: &mut ExecState) -> i32 {
@@ -833,14 +788,14 @@ impl Sandbox {
             let (reader, writer) = tokio::io::duplex(PIPE_CAPACITY_BYTES);
             let count = Arc::new(AtomicUsize::new(0));
             let broken = Arc::new(AtomicBool::new(false));
+            let wake = Arc::new(SharedWake::new());
+            let shared_waker = Waker::from(Arc::clone(&wake));
             pipe_readers.push(Some(Box::pin(reader)));
             pipe_writers.push(Some(PipeDestination {
                 writer: SharedCountingPipeWriter {
                     inner: Some(Arc::new(Mutex::new(writer))),
-                    wake: Arc::new(PipeWake {
-                        waiters: Mutex::new(BTreeMap::new()),
-                        next_id: AtomicUsize::new(1),
-                    }),
+                    wake,
+                    shared_waker,
                     id: 0,
                     bytes: Arc::clone(&count),
                     broken: Arc::clone(&broken),
@@ -892,61 +847,12 @@ impl Sandbox {
             } else {
                 None
             };
-            let stdout_pipe = default_pipe.clone();
-            let stderr_pipe = if matches!(
-                stage.redirects.stderr,
-                OutputDestination::Capture(CaptureFd::Stdout)
-            ) {
-                default_pipe
-            } else {
-                None
-            };
-            let (stdout, stdout_sinks, stdout_pipe_broken) = match writer_for_destination(
-                &stage.fs,
-                &stage.redirects.stdout,
-                &exec.stdout,
-                &exec.stderr,
-                stdout_pipe,
-            )
-            .await
-            {
-                Ok(writer) => writer,
-                Err((path, err)) => {
-                    let _ = finish_redirects(&stage.redirects).await;
-                    outcomes[index] = Some(StageOutcome::failed(
-                        index,
-                        stage.name,
-                        stage.counts_command,
-                        format!("{path}: {}\n", errno_message(err.errno())),
-                    ));
-                    continue;
-                }
-            };
-            let (stderr, stderr_sinks, stderr_pipe_broken) = match writer_for_destination(
-                &stage.fs,
-                &stage.redirects.stderr,
-                &exec.stdout,
-                &exec.stderr,
-                stderr_pipe,
-            )
-            .await
-            {
-                Ok(writer) => writer,
-                Err((path, err)) => {
-                    drop(stdout);
-                    drain_file_sinks(stdout_sinks).await;
-                    let _ = finish_redirects(&stage.redirects).await;
-                    outcomes[index] = Some(StageOutcome::failed(
-                        index,
-                        stage.name,
-                        stage.counts_command,
-                        format!("{path}: {}\n", errno_message(err.errno())),
-                    ));
-                    continue;
-                }
-            };
-            let pipe_broken = stdout_pipe_broken.or(stderr_pipe_broken);
-            let sinks = dedup_file_sinks(stdout_sinks, stderr_sinks);
+            let StageWriters {
+                stdout,
+                stderr,
+                sinks,
+                pipe_broken,
+            } = prepare_stage_writers(&stage.redirects, &exec.stdout, &exec.stderr, default_pipe);
 
             let handle = tasks.spawn(async move {
                 run_stage_task(index, stage, stdin, stdout, stderr, sinks, pipe_broken).await
@@ -1681,30 +1587,107 @@ struct PipeDestination {
 
 struct SharedCountingPipeWriter {
     inner: Option<Arc<Mutex<DuplexStream>>>,
-    wake: Arc<PipeWake>,
+    wake: Arc<SharedWake>,
+    shared_waker: Waker,
     id: usize,
     bytes: Arc<AtomicUsize>,
     broken: Arc<AtomicBool>,
 }
 
-// DuplexStream has one write waker. Duplicated descriptors may be polled by
-// different tasks, so its readiness must wake every waiting descriptor.
-struct PipeWake {
-    waiters: Mutex<BTreeMap<usize, Waker>>,
+// Fixed 2-slot waiter table (stdout + stderr) with a lock-free generation
+// counter so ready writes perform zero waiter locks or heap allocations, while
+// pending duplicated descriptors never lose wakeups.
+struct SharedWake {
+    generation: AtomicUsize,
     next_id: AtomicUsize,
+    waiters: Mutex<WaiterSlots>,
 }
-impl Wake for PipeWake {
+
+#[derive(Default)]
+struct WaiterSlots {
+    slots: [Option<(usize, Waker)>; 2],
+    overflow: Vec<(usize, Waker)>,
+}
+
+impl WaiterSlots {
+    fn insert(&mut self, id: usize, waker: Waker) {
+        if id < 2 {
+            self.slots[id] = Some((id, waker));
+            return;
+        }
+        if let Some(entry) = self.overflow.iter_mut().find(|(k, _)| *k == id) {
+            entry.1 = waker;
+        } else {
+            self.overflow.push((id, waker));
+        }
+    }
+
+    fn remove(&mut self, id: usize) {
+        if id < 2 {
+            self.slots[id] = None;
+            return;
+        }
+        if let Some(pos) = self.overflow.iter().position(|(k, _)| *k == id) {
+            self.overflow.swap_remove(pos);
+        }
+    }
+
+    fn take_all(&mut self) -> ([Option<Waker>; 2], Vec<Waker>) {
+        let s0 = self.slots[0].take().map(|(_, w)| w);
+        let s1 = self.slots[1].take().map(|(_, w)| w);
+        let overflow = self.overflow.drain(..).map(|(_, w)| w).collect();
+        ([s0, s1], overflow)
+    }
+}
+
+impl SharedWake {
+    fn new() -> Self {
+        Self {
+            generation: AtomicUsize::new(0),
+            next_id: AtomicUsize::new(1),
+            waiters: Mutex::new(WaiterSlots::default()),
+        }
+    }
+
+    fn register(&self, id: usize, waker: &Waker) {
+        self.waiters
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(id, waker.clone());
+    }
+
+    fn remove(&self, id: usize) {
+        self.waiters
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(id);
+    }
+
+    fn generation(&self) -> usize {
+        self.generation.load(Ordering::Acquire)
+    }
+}
+
+impl Wake for SharedWake {
     fn wake(self: Arc<Self>) {
         self.wake_by_ref();
     }
     fn wake_by_ref(self: &Arc<Self>) {
-        let waiters =
-            std::mem::take(&mut *self.waiters.lock().unwrap_or_else(PoisonError::into_inner));
-        for waker in waiters.into_values() {
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        let (slots, overflow) = self
+            .waiters
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take_all();
+        for waker in slots.into_iter().flatten() {
+            waker.wake();
+        }
+        for waker in overflow {
             waker.wake();
         }
     }
 }
+
 impl Clone for SharedCountingPipeWriter {
     fn clone(&self) -> Self {
         Self {
@@ -1712,17 +1695,14 @@ impl Clone for SharedCountingPipeWriter {
             bytes: Arc::clone(&self.bytes),
             broken: Arc::clone(&self.broken),
             wake: Arc::clone(&self.wake),
+            shared_waker: self.shared_waker.clone(),
             id: self.wake.next_id.fetch_add(1, Ordering::Relaxed),
         }
     }
 }
 impl Drop for SharedCountingPipeWriter {
     fn drop(&mut self) {
-        self.wake
-            .waiters
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&self.id);
+        self.wake.remove(self.id);
     }
 }
 
@@ -1735,32 +1715,30 @@ impl AsyncWrite for SharedCountingPipeWriter {
         let Some(pipe) = &self.inner else {
             return Poll::Ready(Err(io::Error::from(io::ErrorKind::BrokenPipe)));
         };
-        self.wake
-            .waiters
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(self.id, cx.waker().clone());
-        let waker = Waker::from(Arc::clone(&self.wake));
-        let mut shared_cx = Context::from_waker(&waker);
-        let mut inner = pipe.lock().unwrap_or_else(PoisonError::into_inner);
-        let result = Pin::new(&mut *inner).poll_write(&mut shared_cx, buf);
-        if result.is_ready() {
-            self.wake
-                .waiters
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .remove(&self.id);
-        }
-        match result {
-            Poll::Ready(Ok(n)) => {
-                self.bytes.fetch_add(n, Ordering::Relaxed);
-                Poll::Ready(Ok(n))
+        let mut shared_cx = Context::from_waker(&self.shared_waker);
+        loop {
+            let gen_before = self.wake.generation();
+            let result = {
+                let mut inner = pipe.lock().unwrap_or_else(PoisonError::into_inner);
+                Pin::new(&mut *inner).poll_write(&mut shared_cx, buf)
+            };
+            match result {
+                Poll::Ready(Ok(n)) => {
+                    self.bytes.fetch_add(n, Ordering::Relaxed);
+                    return Poll::Ready(Ok(n));
+                }
+                Poll::Ready(Err(err)) if err.kind() == io::ErrorKind::BrokenPipe => {
+                    self.broken.store(true, Ordering::Relaxed);
+                    return Poll::Ready(Err(err));
+                }
+                Poll::Ready(other) => return Poll::Ready(other),
+                Poll::Pending => {
+                    self.wake.register(self.id, cx.waker());
+                    if self.wake.generation() == gen_before {
+                        return Poll::Pending;
+                    }
+                }
             }
-            Poll::Ready(Err(err)) if err.kind() == io::ErrorKind::BrokenPipe => {
-                self.broken.store(true, Ordering::Relaxed);
-                Poll::Ready(Err(err))
-            }
-            other => other,
         }
     }
 
@@ -1771,11 +1749,7 @@ impl AsyncWrite for SharedCountingPipeWriter {
 
     fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        this.wake
-            .waiters
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&this.id);
+        this.wake.remove(this.id);
         this.inner = None;
         Poll::Ready(Ok(()))
     }
@@ -1783,35 +1757,64 @@ impl AsyncWrite for SharedCountingPipeWriter {
 
 struct FileSink(Arc<RedirectFile>);
 
-// Duplication shares one description and offset. Accept at most one owned
-// chunk per destination; pending lock acquisition owns no caller bytes, so a
-// cancelled write can safely be followed by a write of a different buffer.
-type RedirectLock =
-    Pin<Box<dyn Future<Output = tokio::sync::OwnedMutexGuard<RedirectState>> + Send>>;
+// Duplication shares one description and offset. Fast sync handles execute
+// inline with zero allocation; slow/async handles keep at most one in-flight
+// write future directly on `RedirectState` (cancelling cleanly on drop with no
+// detached tasks) and wake all waiting descriptors via `SharedWake`.
+type InFlightWrite = Pin<Box<dyn Future<Output = VfsResult<usize>> + Send>>;
+
 struct RedirectWriter {
     target: Arc<RedirectFile>,
-    pending: Option<RedirectLock>,
+    id: usize,
+    shared_waker: Waker,
 }
-impl RedirectWriter {
-    fn poll_lock(
-        &mut self,
-        cx: &mut Context<'_>,
-    ) -> Poll<tokio::sync::OwnedMutexGuard<RedirectState>> {
-        if self.pending.is_none() {
-            self.pending = Some(Box::pin(Arc::clone(&self.target.state).lock_owned()));
-        }
-        let result = self
-            .pending
-            .as_mut()
-            .expect("lock installed")
-            .as_mut()
-            .poll(cx);
-        if result.is_ready() {
-            self.pending = None;
-        }
-        result
+
+impl Drop for RedirectWriter {
+    fn drop(&mut self) {
+        self.target.wake.remove(self.id);
     }
 }
+
+impl RedirectFile {
+    fn poll_in_flight(
+        &self,
+        state: &mut RedirectState,
+        waiter_id: usize,
+        shared_waker: &Waker,
+        cx: &mut Context<'_>,
+    ) -> Poll<()> {
+        loop {
+            let Some(fut) = state.in_flight.as_mut() else {
+                return Poll::Ready(());
+            };
+            let gen_before = self.wake.generation();
+            let mut shared_cx = Context::from_waker(shared_waker);
+            match fut.as_mut().poll(&mut shared_cx) {
+                Poll::Ready(Ok(bytes)) => {
+                    state.in_flight = None;
+                    state.offset = state.offset.saturating_add(bytes as u64);
+                    self.wake.wake_by_ref();
+                    return Poll::Ready(());
+                }
+                Poll::Ready(Err(err)) => {
+                    state.in_flight = None;
+                    if state.error.is_none() {
+                        state.error = Some(err);
+                    }
+                    self.wake.wake_by_ref();
+                    return Poll::Ready(());
+                }
+                Poll::Pending => {
+                    self.wake.register(waiter_id, cx.waker());
+                    if self.wake.generation() == gen_before {
+                        return Poll::Pending;
+                    }
+                }
+            }
+        }
+    }
+}
+
 impl AsyncWrite for RedirectWriter {
     fn poll_write(
         self: Pin<&mut Self>,
@@ -1819,10 +1822,18 @@ impl AsyncWrite for RedirectWriter {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
-        let mut state = match this.poll_lock(cx) {
-            Poll::Pending => return Poll::Pending,
-            Poll::Ready(state) => state,
-        };
+        let mut state = this
+            .target
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if this
+            .target
+            .poll_in_flight(&mut state, this.id, &this.shared_waker, cx)
+            .is_pending()
+        {
+            return Poll::Pending;
+        }
         if let Some(err) = state.error {
             return Poll::Ready(Err(io::Error::other(err)));
         }
@@ -1833,48 +1844,65 @@ impl AsyncWrite for RedirectWriter {
         if n == 0 {
             return Poll::Ready(Ok(0));
         }
+        // Fast sync handles execute inline with zero allocation or task overhead.
+        if let Some(result) = this
+            .target
+            .fs
+            .try_write_all_at_fast(handle, state.offset, &buf[..n])
+        {
+            return match result {
+                Ok(written) => {
+                    state.offset = state.offset.saturating_add(written as u64);
+                    Poll::Ready(Ok(written))
+                }
+                Err(err) => {
+                    state.error = Some(err);
+                    Poll::Ready(Err(io::Error::other(err)))
+                }
+            };
+        }
         let data = buf[..n].to_vec();
         let fs = this.target.fs.clone();
-        // Retain an error if the task panics or is discarded during runtime
-        // shutdown. Completion clears it only after every byte is written.
-        state.error = Some(VfsError::new(Errno::EIO));
-        task::spawn(async move {
-            let mut written = 0;
-            while written < data.len() {
-                match fs
-                    .write_at(handle, state.offset, data[written..].to_vec())
-                    .await
-                {
-                    Ok(0) => {
-                        state.error = Some(VfsError::new(Errno::ENOSPC));
-                        return;
-                    }
-                    Ok(bytes) => {
-                        written += bytes;
-                        state.offset = state.offset.saturating_add(bytes as u64);
-                    }
-                    Err(err) => {
-                        state.error = Some(err);
-                        return;
-                    }
-                }
-                if let Err(err) = fs.checkpoint().await {
-                    state.error = Some(err);
-                    return;
-                }
-            }
-            state.error = None;
+        let offset = state.offset;
+        let mut fut: InFlightWrite = Box::pin(async move {
+            let written = fs.write_all_at(handle, offset, data).await?;
+            fs.checkpoint().await?;
+            Ok(written)
         });
-        Poll::Ready(Ok(n))
-    }
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        match self.get_mut().poll_lock(cx) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(state) => {
-                Poll::Ready(state.error.map_or(Ok(()), |err| Err(io::Error::other(err))))
+        let mut shared_cx = Context::from_waker(&this.shared_waker);
+        match fut.as_mut().poll(&mut shared_cx) {
+            Poll::Ready(Ok(written)) => {
+                state.offset = state.offset.saturating_add(written as u64);
+                Poll::Ready(Ok(n))
+            }
+            Poll::Ready(Err(err)) => {
+                state.error = Some(err);
+                Poll::Ready(Err(io::Error::other(err)))
+            }
+            Poll::Pending => {
+                state.in_flight = Some(fut);
+                Poll::Ready(Ok(n))
             }
         }
     }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let mut state = this
+            .target
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if this
+            .target
+            .poll_in_flight(&mut state, this.id, &this.shared_waker, cx)
+            .is_pending()
+        {
+            return Poll::Pending;
+        }
+        Poll::Ready(state.error.map_or(Ok(()), |err| Err(io::Error::other(err))))
+    }
+
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         self.poll_flush(cx)
     }
@@ -1897,81 +1925,98 @@ async fn close_stdin_redirect(fs: &Fs, redirected: Option<InputRedirect>) {
     }
 }
 
-async fn writer_for_destination(
-    fs: &Fs,
+struct StageWriters {
+    stdout: BoxAsyncWrite,
+    stderr: BoxAsyncWrite,
+    sinks: Vec<FileSink>,
+    pipe_broken: Option<Arc<AtomicBool>>,
+}
+
+fn writer_for_destination(
     destination: &OutputDestination,
     stdout: &CaptureWriter,
     stderr: &CaptureWriter,
     pipe: Option<PipeDestination>,
-) -> Result<(BoxAsyncWrite, Vec<FileSink>, Option<Arc<AtomicBool>>), (String, VfsError)> {
+) -> (BoxAsyncWrite, Option<FileSink>, Option<Arc<AtomicBool>>) {
     match destination {
         OutputDestination::Capture(CaptureFd::Stdout) => {
             if let Some(pipe) = pipe {
-                Ok((Box::pin(pipe.writer), Vec::new(), Some(pipe.broken)))
+                (Box::pin(pipe.writer), None, Some(pipe.broken))
             } else {
-                Ok((stdout.boxed(), Vec::new(), None))
+                (stdout.boxed(), None, None)
             }
         }
-        OutputDestination::Capture(CaptureFd::Stderr) => Ok((stderr.boxed(), Vec::new(), None)),
+        OutputDestination::Capture(CaptureFd::Stderr) => (stderr.boxed(), None, None),
         OutputDestination::File(target) => {
-            let (writer, sink) = file_writer(fs, target).await?;
-            Ok((writer, vec![sink], None))
+            let id = target.wake.next_id.fetch_add(1, Ordering::Relaxed);
+            let shared_waker = Waker::from(Arc::clone(&target.wake));
+            (
+                Box::pin(RedirectWriter {
+                    target: Arc::clone(target),
+                    id,
+                    shared_waker,
+                }),
+                Some(FileSink(Arc::clone(target))),
+                None,
+            )
         }
     }
 }
 
-async fn writer_for_destination_or_report(
-    command_name: &str,
-    fs: &Fs,
-    destination: &OutputDestination,
-    stdout: &CaptureWriter,
-    stderr: &CaptureWriter,
-    pipe: Option<PipeDestination>,
-) -> Option<(BoxAsyncWrite, Vec<FileSink>, Option<Arc<AtomicBool>>)> {
-    match writer_for_destination(fs, destination, stdout, stderr, pipe).await {
-        Ok(writer) => Some(writer),
-        Err((path, err)) => {
-            stderr.append(
-                format!("{command_name}: {path}: {}\n", errno_message(err.errno())).as_bytes(),
-            );
-            None
-        }
+fn prepare_stage_writers(
+    redirects: &PreparedRedirects,
+    capture_stdout: &CaptureWriter,
+    capture_stderr: &CaptureWriter,
+    default_pipe: Option<PipeDestination>,
+) -> StageWriters {
+    let stdout_pipe = default_pipe.clone();
+    let stderr_pipe = if matches!(
+        redirects.stderr,
+        OutputDestination::Capture(CaptureFd::Stdout)
+    ) {
+        default_pipe
+    } else {
+        None
+    };
+    let (stdout, stdout_sink, stdout_pipe_broken) = writer_for_destination(
+        &redirects.stdout,
+        capture_stdout,
+        capture_stderr,
+        stdout_pipe,
+    );
+    let (stderr, stderr_sink, stderr_pipe_broken) = writer_for_destination(
+        &redirects.stderr,
+        capture_stdout,
+        capture_stderr,
+        stderr_pipe,
+    );
+    let mut sinks = Vec::with_capacity(2);
+    if let Some(sink) = stdout_sink {
+        sinks.push(sink);
     }
-}
-
-async fn file_writer(
-    _fs: &Fs,
-    target: &Arc<RedirectFile>,
-) -> Result<(BoxAsyncWrite, FileSink), (String, VfsError)> {
-    Ok((
-        Box::pin(RedirectWriter {
-            target: Arc::clone(target),
-            pending: None,
-        }),
-        FileSink(Arc::clone(target)),
-    ))
-}
-
-fn dedup_file_sinks(mut stdout: Vec<FileSink>, stderr: Vec<FileSink>) -> Vec<FileSink> {
-    for sink in stderr {
-        if !stdout
+    if let Some(sink) = stderr_sink
+        && !sinks
             .iter()
             .any(|existing| Arc::ptr_eq(&existing.0, &sink.0))
-        {
-            stdout.push(sink);
+    {
+        sinks.push(sink);
+    }
+    StageWriters {
+        stdout,
+        stderr,
+        sinks,
+        pipe_broken: stdout_pipe_broken.or(stderr_pipe_broken),
+    }
+}
+
+async fn finish_file_sinks(name: &str, sinks: Vec<FileSink>) -> Vec<String> {
+    let mut errors = Vec::new();
+    for sink in sinks {
+        if let Err((path, err)) = sink.0.finish().await {
+            errors.push(format!("{name}: {path}: {}\n", errno_message(err.errno())));
         }
     }
-    stdout
-}
-
-async fn await_file_sink(sink: FileSink) -> Result<(), (String, VfsError)> {
-    sink.0.finish().await
-}
-
-async fn drain_file_sinks(sinks: Vec<FileSink>) {
-    for sink in sinks {
-        let _ = await_file_sink(sink).await;
-    }
+    errors
 }
 
 async fn run_stage_task(
@@ -1999,14 +2044,10 @@ async fn run_stage_task(
         run_registered_stage(stage, stdin, stdout, stderr).await
     };
     let mut exit_code = result.exit_code;
-    let mut redirect_errors = Vec::new();
-    let mut had_redirect_error = false;
-    for sink in sinks {
-        if let Err((path, err)) = await_file_sink(sink).await {
-            redirect_errors.push(format!("{name}: {path}: {}\n", errno_message(err.errno())));
-            exit_code = 1;
-            had_redirect_error = true;
-        }
+    let redirect_errors = finish_file_sinks(&name, sinks).await;
+    let had_redirect_error = !redirect_errors.is_empty();
+    if had_redirect_error {
+        exit_code = 1;
     }
     if !had_redirect_error
         && exit_code != 0
@@ -2126,25 +2167,59 @@ enum CaptureFd {
 struct RedirectFile {
     path: String,
     fs: Fs,
-    state: Arc<tokio::sync::Mutex<RedirectState>>,
+    wake: Arc<SharedWake>,
+    state: Mutex<RedirectState>,
 }
 struct RedirectState {
     handle: Option<crate::vfs::FileHandle>,
     offset: u64,
     error: Option<VfsError>,
+    in_flight: Option<InFlightWrite>,
 }
 impl RedirectFile {
     async fn finish(&self) -> Result<(), (String, VfsError)> {
-        let mut state = self.state.lock().await;
-        if let Some(handle) = state.handle.take() {
-            let result = if state.error.is_some() || self.fs.is_cancelled() {
+        let waiter_id = self.wake.next_id.fetch_add(1, Ordering::Relaxed);
+        let shared_waker = Waker::from(Arc::clone(&self.wake));
+        struct RemoveOnDrop<'a> {
+            wake: &'a SharedWake,
+            id: usize,
+        }
+        impl Drop for RemoveOnDrop<'_> {
+            fn drop(&mut self) {
+                self.wake.remove(self.id);
+            }
+        }
+        let _remove = RemoveOnDrop {
+            wake: &self.wake,
+            id: waiter_id,
+        };
+        std::future::poll_fn(|cx| {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            self.poll_in_flight(&mut state, waiter_id, &shared_waker, cx)
+        })
+        .await;
+        let (handle, should_abort, existing_err) = {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            (
+                state.handle.take(),
+                state.error.is_some() || self.fs.is_cancelled(),
+                state.error,
+            )
+        };
+        let mut final_err = existing_err;
+        if let Some(handle) = handle {
+            let result = if should_abort {
                 self.fs.abort(handle).await
             } else {
                 self.fs.close(handle).await
             };
-            if state.error.is_none() {
-                state.error = result.err();
+            if final_err.is_none() {
+                final_err = result.err();
             }
+        }
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.error.is_none() {
+            state.error = final_err;
         }
         state
             .error
@@ -2222,11 +2297,13 @@ async fn prepare_redirects(
                             let target = Arc::new(RedirectFile {
                                 path,
                                 fs: fs.clone(),
-                                state: Arc::new(tokio::sync::Mutex::new(RedirectState {
+                                wake: Arc::new(SharedWake::new()),
+                                state: Mutex::new(RedirectState {
                                     handle: Some(handle),
                                     offset: 0,
                                     error: None,
-                                })),
+                                    in_flight: None,
+                                }),
                             });
                             opened.push(Arc::clone(&target));
                             if fd == 1 {
