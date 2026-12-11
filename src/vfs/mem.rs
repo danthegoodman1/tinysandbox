@@ -122,7 +122,13 @@ impl InMemoryVfs {
         if new_len < old_len && Arc::strong_count(&file.data) > 1 {
             file.data = Arc::new(file.data[..new_len].to_vec());
         } else {
-            Arc::make_mut(&mut file.data).resize(new_len, 0);
+            let data = Arc::make_mut(&mut file.data);
+            data.resize(new_len, 0);
+            if new_len < old_len
+                && (new_len == 0 || data.capacity() > new_len.saturating_mul(2).max(4096))
+            {
+                data.shrink_to_fit();
+            }
         }
         state.used_bytes = used_bytes;
         Ok(())
@@ -921,6 +927,33 @@ mod tests {
         assert_eq!(&live_data[..], b"abc");
         assert_eq!(&snapshot_data[..], b"abcdef");
         vfs.close(handle).expect("close handle");
+    }
+
+    #[test]
+    fn truncating_reclaims_backing_vec_capacity() {
+        let vfs = InMemoryVfs::new(VfsQuota {
+            max_files: 16,
+            max_bytes: 512 * 1024,
+            max_file_size: 256 * 1024,
+        });
+        let payload = vec![b'x'; 256 * 1024];
+        let handle = vfs
+            .open("/file", OpenMode::read_write().create_new())
+            .expect("open");
+        for _ in 0..8 {
+            vfs.write_at(handle, 0, &payload).expect("write");
+            vfs.truncate(handle, 0).expect("truncate to zero");
+            assert_eq!(only_file_data(&vfs).capacity(), 0);
+        }
+
+        vfs.write_at(handle, 0, &payload).expect("write again");
+        vfs.truncate(handle, 64).expect("truncate to 64");
+        assert!(
+            only_file_data(&vfs).capacity() <= 4096,
+            "expected capacity <= 4096 after shrink, got {}",
+            only_file_data(&vfs).capacity()
+        );
+        vfs.close(handle).expect("close");
     }
 
     fn only_file_data(vfs: &InMemoryVfs) -> Arc<Vec<u8>> {

@@ -358,6 +358,7 @@ impl Sandbox {
                     exit_code: 124,
                     metrics: ExecMetrics {
                         wall_time: started.elapsed(),
+                        peak_wasm_memory_bytes: control.peak_wasm_memory(),
                         ..ExecMetrics::empty()
                     },
                 }
@@ -562,7 +563,6 @@ impl Sandbox {
         }
 
         let mut command_env = env;
-        command_env.insert("?".to_owned(), exec.last_status.to_string());
 
         let mut special_stdout = Vec::new();
         let mut special_stderr = Vec::new();
@@ -587,6 +587,7 @@ impl Sandbox {
             )
             .await
             else {
+                let _ = finish_redirects(&redirects).await;
                 return 1;
             };
             let Some((mut stderr, stderr_sinks, _)) = writer_for_destination_or_report(
@@ -601,13 +602,14 @@ impl Sandbox {
             else {
                 drop(stdout);
                 drain_file_sinks(stdout_sinks).await;
+                let _ = finish_redirects(&redirects).await;
                 return 1;
             };
             let _ = stdout.write_all(&special_stdout).await;
             let _ = stderr.write_all(&special_stderr).await;
             drop(stdout);
             drop(stderr);
-            for sink in stdout_sinks.into_iter().chain(stderr_sinks) {
+            for sink in dedup_file_sinks(stdout_sinks, stderr_sinks) {
                 if let Err((path, err)) = await_file_sink(sink).await {
                     exec.write_stderr(
                         format!("{command_name}: {path}: {}\n", errno_message(err.errno()))
@@ -627,6 +629,7 @@ impl Sandbox {
         let stdin = match stdin_for(&fs, redirects.stdin.take()).await {
             Ok(stdin) => stdin,
             Err((path, err)) => {
+                let _ = finish_redirects(&redirects).await;
                 exec.write_stderr(
                     format!("{command_name}: {path}: {}\n", errno_message(err.errno())).as_bytes(),
                 );
@@ -643,6 +646,7 @@ impl Sandbox {
         )
         .await
         else {
+            let _ = finish_redirects(&redirects).await;
             return 1;
         };
         let Some((stderr, stderr_sinks, _)) = writer_for_destination_or_report(
@@ -657,6 +661,7 @@ impl Sandbox {
         else {
             drop(stdout);
             drain_file_sinks(stdout_sinks).await;
+            let _ = finish_redirects(&redirects).await;
             return 1;
         };
 
@@ -665,6 +670,7 @@ impl Sandbox {
                 name: command_name.clone(),
                 args,
                 env: command_env,
+                last_status: exec.last_status,
                 cwd: session.cwd.clone(),
                 fs: fs.clone(),
                 command: self.commands.get(&command_name).cloned(),
@@ -691,7 +697,7 @@ impl Sandbox {
         let mut status = result.exit_code;
         let duration = started.elapsed();
 
-        for sink in stdout_sinks.into_iter().chain(stderr_sinks) {
+        for sink in dedup_file_sinks(stdout_sinks, stderr_sinks) {
             if let Err((path, err)) = await_file_sink(sink).await {
                 exec.write_stderr(
                     format!("{command_name}: {path}: {}\n", errno_message(err.errno())).as_bytes(),
@@ -716,7 +722,7 @@ impl Sandbox {
     ) -> PreparedStage {
         let ExpandedCommand {
             syntax: simple,
-            mut env,
+            env,
             words,
             targets,
         } = expanded;
@@ -734,7 +740,6 @@ impl Sandbox {
             Arc::clone(&exec.control),
             Arc::clone(&self.pools),
         );
-        env.insert("?".to_owned(), exec.last_status.to_string());
         let redirects = match prepare_redirects(simple, targets, &fs).await {
             Ok(redirects) => redirects,
             Err((path, err)) => {
@@ -742,6 +747,7 @@ impl Sandbox {
                     name: name.clone(),
                     args: Vec::new(),
                     env,
+                    last_status: exec.last_status,
                     cwd: session.cwd.clone(),
                     fs,
                     command: None,
@@ -772,6 +778,7 @@ impl Sandbox {
             name: name.clone(),
             args,
             env,
+            last_status: exec.last_status,
             cwd: session.cwd.clone(),
             fs,
             command: self.commands.get(&name).cloned(),
@@ -821,6 +828,7 @@ impl Sandbox {
 
         let total = stages.len();
         let mut tasks = task::JoinSet::new();
+        let mut task_indices = BTreeMap::new();
         let mut outcomes: Vec<Option<StageOutcome>> = (0..total).map(|_| None).collect();
         for (index, stage) in stages.into_iter().enumerate() {
             let mut stage = stage;
@@ -844,6 +852,7 @@ impl Sandbox {
                 Ok(stdin) => stdin,
                 Err((path, err)) => {
                     drop(pipe_writers.get_mut(index).and_then(Option::take));
+                    let _ = finish_redirects(&stage.redirects).await;
                     outcomes[index] = Some(StageOutcome::failed(
                         index,
                         stage.name,
@@ -879,6 +888,7 @@ impl Sandbox {
             {
                 Ok(writer) => writer,
                 Err((path, err)) => {
+                    let _ = finish_redirects(&stage.redirects).await;
                     outcomes[index] = Some(StageOutcome::failed(
                         index,
                         stage.name,
@@ -901,6 +911,7 @@ impl Sandbox {
                 Err((path, err)) => {
                     drop(stdout);
                     drain_file_sinks(stdout_sinks).await;
+                    let _ = finish_redirects(&stage.redirects).await;
                     outcomes[index] = Some(StageOutcome::failed(
                         index,
                         stage.name,
@@ -911,28 +922,32 @@ impl Sandbox {
                 }
             };
             let pipe_broken = stdout_pipe_broken.or(stderr_pipe_broken);
-            let sinks = stdout_sinks.into_iter().chain(stderr_sinks).collect();
+            let sinks = dedup_file_sinks(stdout_sinks, stderr_sinks);
 
-            tasks.spawn(async move {
+            let handle = tasks.spawn(async move {
                 run_stage_task(index, stage, stdin, stdout, stderr, sinks, pipe_broken).await
             });
+            task_indices.insert(handle.id(), index);
         }
 
         while let Some(task) = tasks.join_next().await {
             let outcome = match task {
                 Ok(outcome) => outcome,
-                Err(err) => StageOutcome {
-                    index: 0,
-                    timing: CommandTiming {
-                        name: "<task>".to_owned(),
-                        duration: Duration::ZERO,
+                Err(err) => {
+                    let index = task_indices.remove(&err.id()).unwrap_or(0);
+                    StageOutcome {
+                        index,
+                        timing: CommandTiming {
+                            name: "<task>".to_owned(),
+                            duration: Duration::ZERO,
+                            exit_code: 1,
+                        },
                         exit_code: 1,
-                    },
-                    exit_code: 1,
-                    peak_wasm_memory_bytes: None,
-                    redirect_errors: vec![format!("tinysandbox: command task failed: {err}\n")],
-                    counts_command: true,
-                },
+                        peak_wasm_memory_bytes: None,
+                        redirect_errors: vec![format!("tinysandbox: command task failed: {err}\n")],
+                        counts_command: true,
+                    }
+                }
             };
             let index = outcome.index;
             outcomes[index] = Some(outcome);
@@ -1048,6 +1063,14 @@ impl SandboxBuilder {
     pub fn without_command(mut self, name: &str) -> Self {
         self.commands.remove(name);
         self
+    }
+
+    /// Whether `name` is a shell builtin (`cd`, `export`, `unset`) that cannot
+    /// be overridden via [`SandboxBuilder::command`] or [`SandboxBuilder::command_obj`].
+    pub fn is_reserved_command(name: &str) -> bool {
+        ShellBuiltin::ALL
+            .iter()
+            .any(|builtin| builtin.name() == name)
     }
 
     /// Whether a command is currently registered under this exact name.
@@ -1554,6 +1577,7 @@ struct PreparedStage {
     name: String,
     args: Vec<String>,
     env: BTreeMap<String, String>,
+    last_status: i32,
     cwd: String,
     fs: Fs,
     command: Option<RegisteredCommand>,
@@ -1881,6 +1905,18 @@ async fn file_writer(
     ))
 }
 
+fn dedup_file_sinks(mut stdout: Vec<FileSink>, stderr: Vec<FileSink>) -> Vec<FileSink> {
+    for sink in stderr {
+        if !stdout
+            .iter()
+            .any(|existing| Arc::ptr_eq(&existing.0, &sink.0))
+        {
+            stdout.push(sink);
+        }
+    }
+    stdout
+}
+
 async fn await_file_sink(sink: FileSink) -> Result<(), (String, VfsError)> {
     sink.0.finish().await
 }
@@ -1955,11 +1991,7 @@ async fn run_registered_stage(
         let mut session = Session {
             cwd: stage.cwd.clone(),
             env: stage.env.clone(),
-            last_status: stage
-                .env
-                .get("?")
-                .and_then(|status| status.parse().ok())
-                .unwrap_or(0),
+            last_status: stage.last_status,
         };
         let mut env = stage.env.clone();
         let mut special_stdout = Vec::new();
@@ -2075,8 +2107,12 @@ impl RedirectFile {
 
 async fn finish_redirects(redirects: &PreparedRedirects) -> Result<(), (String, VfsError)> {
     let mut result = Ok(());
+    let mut finished: Vec<&Arc<RedirectFile>> = Vec::new();
     for destination in [&redirects.stdout, &redirects.stderr] {
-        if let OutputDestination::File(file) = destination {
+        if let OutputDestination::File(file) = destination
+            && !finished.iter().any(|seen| Arc::ptr_eq(seen, file))
+        {
+            finished.push(file);
             let close = file.finish().await;
             if result.is_ok() {
                 result = close;
@@ -2208,10 +2244,7 @@ fn default_redirect_fd(op: RedirectOp) -> u32 {
 }
 
 fn assert_not_reserved(name: &str) {
-    if ShellBuiltin::ALL
-        .iter()
-        .any(|builtin| builtin.name() == name)
-    {
+    if SandboxBuilder::is_reserved_command(name) {
         panic!(
             "SandboxBuilder::command cannot register reserved shell builtin '{name}'; cd, export, and unset are interpreted by the shell"
         );

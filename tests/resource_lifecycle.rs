@@ -437,3 +437,123 @@ async fn the_open_handle_ceiling_is_scoped_to_its_pools() {
         .expect("the freed slot is reusable across the domain");
     isolated.fs().close(own).await.expect("release the handle");
 }
+
+#[tokio::test]
+async fn stream_reader_closes_handles_on_eof_within_open_file_limit() {
+    use tinysandbox::sandbox::Limits;
+
+    let vfs = Arc::new(GatedVfs::default());
+    vfs.gate.release();
+    for i in 0..12 {
+        let h = vfs
+            .inner
+            .open(
+                &format!("/f{i:02}.txt"),
+                OpenMode::write_only().create().truncate(),
+            )
+            .unwrap();
+        vfs.inner
+            .write_at(h, 0, format!("line {i}\n").as_bytes())
+            .unwrap();
+        vfs.inner.close(h).unwrap();
+    }
+
+    let mut limits = Limits::default();
+    limits.max_open_files = 2;
+    let sandbox = Sandbox::builder()
+        .mount_arc("slow", Arc::clone(&vfs) as Arc<dyn Vfs>)
+        .limits(limits)
+        .build();
+
+    let files = (0..12)
+        .map(|i| format!("/slow/f{i:02}.txt"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let result = sandbox.exec(&format!("cat {files} | wc -l")).await;
+    assert_eq!(result.exit_code, 0, "stderr: {}", result.stderr);
+    assert_eq!(result.stdout.trim(), "12");
+    assert_eq!(vfs.active.load(Ordering::SeqCst), 0);
+    assert_eq!(vfs.closed.load(Ordering::SeqCst), 12);
+    assert_eq!(vfs.aborted.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn duplicated_redirect_failure_reports_once_and_env_omits_question_mark() {
+    use tinysandbox::vfs::{Errno, VfsError};
+
+    struct FailCloseVfs(InMemoryVfs);
+    impl Vfs for FailCloseVfs {
+        fn stat(&self, path: &str) -> VfsResult<Metadata> {
+            self.0.stat(path)
+        }
+        fn readdir(&self, path: &str) -> VfsResult<Vec<DirEntry>> {
+            self.0.readdir(path)
+        }
+        fn mkdir(&self, path: &str) -> VfsResult<()> {
+            self.0.mkdir(path)
+        }
+        fn rename(&self, from: &str, to: &str) -> VfsResult<()> {
+            self.0.rename(from, to)
+        }
+        fn unlink(&self, path: &str) -> VfsResult<()> {
+            self.0.unlink(path)
+        }
+        fn rmdir(&self, path: &str) -> VfsResult<()> {
+            self.0.rmdir(path)
+        }
+        fn open(&self, path: &str, mode: OpenMode) -> VfsResult<FileHandle> {
+            self.0.open(path, mode)
+        }
+        fn read_at(&self, h: FileHandle, o: u64, b: &mut [u8]) -> VfsResult<usize> {
+            self.0.read_at(h, o, b)
+        }
+        fn write_at(&self, h: FileHandle, o: u64, d: &[u8]) -> VfsResult<usize> {
+            self.0.write_at(h, o, d)
+        }
+        fn truncate(&self, h: FileHandle, l: u64) -> VfsResult<()> {
+            self.0.truncate(h, l)
+        }
+        fn close(&self, h: FileHandle) -> VfsResult<()> {
+            let _ = self.0.close(h);
+            Err(VfsError::new(Errno::ENOSPC))
+        }
+    }
+
+    let seen_question_mark = Arc::new(AtomicUsize::new(0));
+    let seen_clone = Arc::clone(&seen_question_mark);
+    let sandbox = Sandbox::builder()
+        .mount("disk", FailCloseVfs(InMemoryVfs::default()))
+        .command("checkenv", move |ctx| {
+            let seen = Arc::clone(&seen_clone);
+            async move {
+                if ctx.env.contains_key("?") {
+                    seen.fetch_add(1, Ordering::SeqCst);
+                }
+                CommandResult::success()
+            }
+        })
+        .command("boom", |_ctx| async move {
+            panic!("stage panic");
+        })
+        .build();
+
+    let redir = sandbox.exec("echo hi > /disk/out 2>&1").await;
+    assert_eq!(redir.exit_code, 1);
+    assert_eq!(
+        redir.stderr.lines().count(),
+        1,
+        "2>&1 redirect failure should be reported once, got: {:?}",
+        redir.stderr
+    );
+
+    let env_res = sandbox.exec("checkenv && echo ok | checkenv").await;
+    assert_eq!(env_res.exit_code, 0);
+    assert_eq!(seen_question_mark.load(Ordering::SeqCst), 0);
+
+    let pipe_panic = sandbox.exec("echo hi | boom").await;
+    assert_eq!(
+        pipe_panic.exit_code, 1,
+        "panicked last stage must determine pipeline exit status"
+    );
+    assert!(pipe_panic.stderr.contains("command task failed"));
+}

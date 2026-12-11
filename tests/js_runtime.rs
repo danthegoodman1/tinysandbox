@@ -2518,3 +2518,43 @@ async fn js_teardown_finishes_the_runs_that_ended_and_aborts_the_ones_cut_short(
         );
     }
 }
+
+#[tokio::test]
+async fn js_read_write_supports_hex_and_base64_and_omits_question_mark_env() {
+    let sandbox = Sandbox::builder().build();
+    let result = sandbox
+        .exec(
+            r#"js -e '
+const fs = require("fs");
+fs.writeFileSync("/workspace/a.bin", "68656c6c6f", "hex");
+fs.writeFileSync("/workspace/b.bin", "d29ybGQ=", { encoding: "base64" });
+const out = {
+  hex: fs.readFileSync("/workspace/a.bin", "hex"),
+  b64: fs.readFileSync("/workspace/a.bin", { encoding: "base64" }),
+  bText: fs.readFileSync("/workspace/b.bin", "utf8"),
+  hasQuestion: Object.prototype.hasOwnProperty.call(process.env, "?"),
+};
+console.log(JSON.stringify(out));
+'"#,
+        )
+        .await;
+    assert_eq!(result.exit_code, 0, "stderr: {}", result.stderr);
+    assert_eq!(
+        result.stdout.trim(),
+        r#"{"hex":"68656c6c6f","b64":"aGVsbG8=","bText":"world","hasQuestion":false}"#
+    );
+}
+
+#[tokio::test]
+async fn js_reports_peak_wasm_memory_on_timeout() {
+    let mut limits = Limits::default();
+    limits.wall_time = Duration::from_millis(50);
+    let sandbox = Sandbox::builder().limits(limits).build();
+    let result = sandbox.exec("js -e 'while (true) {}'").await;
+    assert_eq!(result.exit_code, 124, "stderr: {}", result.stderr);
+    assert!(
+        result.metrics.peak_wasm_memory_bytes.unwrap_or(0) >= 19 * 64 * 1024,
+        "expected non-zero peak_wasm_memory_bytes on timeout, got {:?}",
+        result.metrics.peak_wasm_memory_bytes
+    );
+}

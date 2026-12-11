@@ -445,71 +445,83 @@ function* openVfs(vfs, path, mode) {
     }
     return handle;
 }
-function* readAll(vfs, path, maximumBytes, checkpoint = () => { }) {
+function* readAll(vfs, path, maximumBytes, checkpoint = () => { }, reserveHandle) {
     checkpoint();
-    const handle = yield* openVfs(vfs, path, openMode("r", path));
-    const chunks = [];
-    let length = 0;
-    let failure;
+    const release = reserveHandle?.(path);
     try {
-        for (;;) {
-            checkpoint();
-            const buffer = new Uint8Array(Math.min(8192, maximumBytes - Math.min(length, maximumBytes) + 1));
-            const count = yield* callVfs(vfs, "readAt", [handle, length, buffer], "read");
-            checkpoint();
-            if (!Number.isSafeInteger(count) || count < 0 || count > buffer.byteLength)
-                throw vfsFailure(new Error("invalid VFS read count"), "read");
-            if (count === 0)
-                break;
-            chunks.push(buffer.slice(0, count));
-            length += count;
-            if (length > maximumBytes)
-                throw new RangeError(`source exceeded limit of ${maximumBytes} bytes`);
+        const handle = yield* openVfs(vfs, path, openMode("r", path));
+        const chunks = [];
+        let length = 0;
+        let failure;
+        try {
+            for (;;) {
+                checkpoint();
+                const buffer = new Uint8Array(Math.min(8192, maximumBytes - Math.min(length, maximumBytes) + 1));
+                const count = yield* callVfs(vfs, "readAt", [handle, length, buffer], "read");
+                checkpoint();
+                if (!Number.isSafeInteger(count) || count < 0 || count > buffer.byteLength)
+                    throw vfsFailure(new Error("invalid VFS read count"), "read");
+                if (count === 0)
+                    break;
+                chunks.push(buffer.slice(0, count));
+                length += count;
+                if (length > maximumBytes)
+                    throw new RangeError(`source exceeded limit of ${maximumBytes} bytes`);
+            }
         }
-    }
-    catch (error) {
-        failure = error;
-    }
-    try {
-        yield* callVfs(vfs, "close", [handle], "close");
-    }
-    catch (error) {
-        if (failure === undefined)
+        catch (error) {
             failure = error;
+        }
+        try {
+            yield* callVfs(vfs, "close", [handle], "close");
+        }
+        catch (error) {
+            if (failure === undefined)
+                failure = error;
+        }
+        if (failure !== undefined)
+            throw failure;
+        return join(chunks, length);
     }
-    if (failure !== undefined)
-        throw failure;
-    return join(chunks, length);
+    finally {
+        release?.();
+    }
 }
-function* writeAll(vfs, path, data, append, checkpoint) {
+function* writeAll(vfs, path, data, append, checkpoint, reserveHandle) {
     checkpoint();
-    const mode = openMode(append ? "a" : "w", path);
-    const handle = yield* openVfs(vfs, path, mode);
-    let written = 0;
-    let failure;
+    const release = reserveHandle?.(path);
     try {
-        while (written < data.byteLength) {
-            checkpoint();
-            const count = yield* callVfs(vfs, "writeAt", [handle, written, data.subarray(written)], "write");
-            if (!Number.isSafeInteger(count) || count < 0 || count > data.byteLength - written)
-                throw vfsFailure(new Error("invalid VFS write count"), "write");
-            if (count === 0)
-                throw vfsFailure(new VfsError("ENOSPC"), "write");
-            written += count;
+        const mode = openMode(append ? "a" : "w", path);
+        const handle = yield* openVfs(vfs, path, mode);
+        let written = 0;
+        let failure;
+        try {
+            while (written < data.byteLength) {
+                checkpoint();
+                const count = yield* callVfs(vfs, "writeAt", [handle, written, data.subarray(written)], "write");
+                if (!Number.isSafeInteger(count) || count < 0 || count > data.byteLength - written)
+                    throw vfsFailure(new Error("invalid VFS write count"), "write");
+                if (count === 0)
+                    throw vfsFailure(new VfsError("ENOSPC"), "write");
+                written += count;
+            }
         }
-    }
-    catch (error) {
-        failure = error;
-    }
-    try {
-        yield* callVfs(vfs, failure !== undefined && vfs.abort ? "abort" : "close", [handle], "close");
-    }
-    catch (error) {
-        if (failure === undefined)
+        catch (error) {
             failure = error;
+        }
+        try {
+            yield* callVfs(vfs, failure !== undefined && vfs.abort ? "abort" : "close", [handle], "close");
+        }
+        catch (error) {
+            if (failure === undefined)
+                failure = error;
+        }
+        if (failure !== undefined)
+            throw failure;
     }
-    if (failure !== undefined)
-        throw failure;
+    finally {
+        release?.();
+    }
 }
 function createVfsDispatcher(vfs, cwd, hostInputBytes, hostResponseBytes, maxOpenFiles, checkpoint) {
     const files = new Map();
@@ -537,10 +549,23 @@ function createVfsDispatcher(vfs, cwd, hostInputBytes, hostResponseBytes, maxOpe
             throw invalidVfsCall("tinysandbox", path);
         return path;
     };
+    const reserveHandle = (path) => {
+        if (files.size + opening >= maxOpenFiles) {
+            throw vfsFailure(new VfsError("ENOSPC"), "open", path);
+        }
+        opening++;
+        let released = false;
+        return () => {
+            if (!released) {
+                released = true;
+                opening--;
+            }
+        };
+    };
     const readBytes = Math.min(hostInputBytes, Math.max(0, Math.floor((hostResponseBytes - 128) / 4) * 3));
     const readFile = function* (path, cap) {
         try {
-            return yield* readAll(vfs, path, cap, checkpoint);
+            return yield* readAll(vfs, path, cap, checkpoint, reserveHandle);
         }
         catch (error) {
             if (error instanceof RangeError)
@@ -612,12 +637,12 @@ function createVfsDispatcher(vfs, cwd, hostInputBytes, hostResponseBytes, maxOpe
             }
             case "writeFile": {
                 const path = absolute(args?.path);
-                yield* remapHostFailure(() => writeAll(vfs, path, decodeBase64(args?.data, hostInputBytes), false, checkpoint), "open", path);
+                yield* remapHostFailure(() => writeAll(vfs, path, decodeBase64(args?.data, hostInputBytes), false, checkpoint, reserveHandle), "open", path);
                 return null;
             }
             case "appendFile": {
                 const path = absolute(args?.path);
-                yield* remapHostFailure(() => writeAll(vfs, path, decodeBase64(args?.data, hostInputBytes), true, checkpoint), "open", path);
+                yield* remapHostFailure(() => writeAll(vfs, path, decodeBase64(args?.data, hostInputBytes), true, checkpoint, reserveHandle), "open", path);
                 return null;
             }
             case "mkdir": {
@@ -784,7 +809,7 @@ function createVfsDispatcher(vfs, cwd, hostInputBytes, hostResponseBytes, maxOpe
                 const source = absolute(args?.src);
                 const destination = absolute(args?.dest);
                 const data = yield* remapHostFailure(() => readFile(source, hostInputBytes), "copyfile", source);
-                yield* remapHostFailure(() => writeAll(vfs, destination, data, false, checkpoint), "copyfile", destination);
+                yield* remapHostFailure(() => writeAll(vfs, destination, data, false, checkpoint, reserveHandle), "copyfile", destination);
                 return null;
             }
             default: throw invalidVfsCall("tinysandbox");
@@ -1227,8 +1252,9 @@ export async function createEngine(wasm) {
             if (cleanupExpired) {
                 return { exitCode: 124, stdout: "", stderr: `js: ${cancellationMessage()}\n`, initialWasmMemoryBytes: QUICKJS_INITIAL_MEMORY_BYTES, peakWasmMemoryBytes: memory.buffer.byteLength };
             }
-            if (cleanupFailure !== undefined && exitCode === 0) {
-                exitCode = 1;
+            if (cleanupFailure !== undefined) {
+                if (exitCode === 0)
+                    exitCode = 1;
                 stderr.push(encoder.encode(`js: ${jsonError(cleanupFailure).message}\n`));
                 stderrLength = stderr.reduce((total, chunk) => total + chunk.length, 0);
             }

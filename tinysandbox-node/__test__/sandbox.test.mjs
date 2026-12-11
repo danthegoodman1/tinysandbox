@@ -787,3 +787,20 @@ test('failed whole-file writes abort a custom VFS instead of closing it', async 
   assert.equal(aborted, 1);
   assert.equal(closed, 0);
 });
+
+test('mounts option does not clobber cwd or PWD and reserved commands throw InvalidArg', async () => {
+  const sandbox = new Sandbox({
+    mounts: { input: { type: 'memory' } },
+    cwd: '/input',
+  });
+  const res = await sandbox.exec('pwd && echo $PWD');
+  assert.equal(res.exitCode, 0, res.stderr);
+  assert.equal(res.stdout, '/input\n/input\n');
+
+  for (const name of ['cd', 'export', 'unset']) {
+    assert.throws(
+      () => new Sandbox({ commands: { [name]: () => ({ exitCode: 0 }) } }),
+      /reserved shell builtin/
+    );
+  }
+});

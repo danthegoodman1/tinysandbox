@@ -464,59 +464,69 @@ function* openVfs(vfs: BoundVfs, path: string, mode: VfsOpenMode): VfsOperation<
   return handle;
 }
 
-function* readAll(vfs: BoundVfs, path: string, maximumBytes: number, checkpoint: () => void = () => {}): VfsOperation<Uint8Array> {
+function* readAll(vfs: BoundVfs, path: string, maximumBytes: number, checkpoint: () => void = () => {}, reserveHandle?: (path: string) => () => void): VfsOperation<Uint8Array> {
   checkpoint();
-  const handle = yield* openVfs(vfs, path, openMode("r", path));
-  const chunks: Uint8Array[] = [];
-  let length = 0;
-  let failure: unknown;
+  const release = reserveHandle?.(path);
   try {
-    for (;;) {
-      checkpoint();
-      const buffer = new Uint8Array(Math.min(8192, maximumBytes - Math.min(length, maximumBytes) + 1));
-      const count = yield* callVfs(vfs, "readAt", [handle, length, buffer], "read");
-      checkpoint();
-      if (!Number.isSafeInteger(count) || count < 0 || count > buffer.byteLength) throw vfsFailure(new Error("invalid VFS read count"), "read");
-      if (count === 0) break;
-      chunks.push(buffer.slice(0, count));
-      length += count;
-      if (length > maximumBytes) throw new RangeError(`source exceeded limit of ${maximumBytes} bytes`);
+    const handle = yield* openVfs(vfs, path, openMode("r", path));
+    const chunks: Uint8Array[] = [];
+    let length = 0;
+    let failure: unknown;
+    try {
+      for (;;) {
+        checkpoint();
+        const buffer = new Uint8Array(Math.min(8192, maximumBytes - Math.min(length, maximumBytes) + 1));
+        const count = yield* callVfs(vfs, "readAt", [handle, length, buffer], "read");
+        checkpoint();
+        if (!Number.isSafeInteger(count) || count < 0 || count > buffer.byteLength) throw vfsFailure(new Error("invalid VFS read count"), "read");
+        if (count === 0) break;
+        chunks.push(buffer.slice(0, count));
+        length += count;
+        if (length > maximumBytes) throw new RangeError(`source exceeded limit of ${maximumBytes} bytes`);
+      }
+    } catch (error) {
+      failure = error;
     }
-  } catch (error) {
-    failure = error;
+    try {
+      yield* callVfs(vfs, "close", [handle], "close");
+    } catch (error) {
+      if (failure === undefined) failure = error;
+    }
+    if (failure !== undefined) throw failure;
+    return join(chunks, length);
+  } finally {
+    release?.();
   }
-  try {
-    yield* callVfs(vfs, "close", [handle], "close");
-  } catch (error) {
-    if (failure === undefined) failure = error;
-  }
-  if (failure !== undefined) throw failure;
-  return join(chunks, length);
 }
 
-function* writeAll(vfs: BoundVfs, path: string, data: Uint8Array, append: boolean, checkpoint: () => void): VfsOperation<void> {
+function* writeAll(vfs: BoundVfs, path: string, data: Uint8Array, append: boolean, checkpoint: () => void, reserveHandle?: (path: string) => () => void): VfsOperation<void> {
   checkpoint();
-  const mode = openMode(append ? "a" : "w", path);
-  const handle = yield* openVfs(vfs, path, mode);
-  let written = 0;
-  let failure: unknown;
+  const release = reserveHandle?.(path);
   try {
-    while (written < data.byteLength) {
-      checkpoint();
-      const count = yield* callVfs(vfs, "writeAt", [handle, written, data.subarray(written)], "write");
-      if (!Number.isSafeInteger(count) || count < 0 || count > data.byteLength - written) throw vfsFailure(new Error("invalid VFS write count"), "write");
-      if (count === 0) throw vfsFailure(new VfsError("ENOSPC"), "write");
-      written += count;
+    const mode = openMode(append ? "a" : "w", path);
+    const handle = yield* openVfs(vfs, path, mode);
+    let written = 0;
+    let failure: unknown;
+    try {
+      while (written < data.byteLength) {
+        checkpoint();
+        const count = yield* callVfs(vfs, "writeAt", [handle, written, data.subarray(written)], "write");
+        if (!Number.isSafeInteger(count) || count < 0 || count > data.byteLength - written) throw vfsFailure(new Error("invalid VFS write count"), "write");
+        if (count === 0) throw vfsFailure(new VfsError("ENOSPC"), "write");
+        written += count;
+      }
+    } catch (error) {
+      failure = error;
     }
-  } catch (error) {
-    failure = error;
+    try {
+      yield* callVfs(vfs, failure !== undefined && vfs.abort ? "abort" : "close", [handle], "close");
+    } catch (error) {
+      if (failure === undefined) failure = error;
+    }
+    if (failure !== undefined) throw failure;
+  } finally {
+    release?.();
   }
-  try {
-    yield* callVfs(vfs, failure !== undefined && vfs.abort ? "abort" : "close", [handle], "close");
-  } catch (error) {
-    if (failure === undefined) failure = error;
-  }
-  if (failure !== undefined) throw failure;
 }
 
 function createVfsDispatcher(vfs: BoundVfs, cwd: string, hostInputBytes: number, hostResponseBytes: number, maxOpenFiles: number, checkpoint: () => void) {
@@ -541,9 +551,22 @@ function createVfsDispatcher(vfs: BoundVfs, cwd: string, hostInputBytes: number,
     if (path.includes("\0") || path.split("/").length > 257) throw invalidVfsCall("tinysandbox", path);
     return path;
   };
+  const reserveHandle = (path: string) => {
+    if (files.size + opening >= maxOpenFiles) {
+      throw vfsFailure(new VfsError("ENOSPC"), "open", path);
+    }
+    opening++;
+    let released = false;
+    return () => {
+      if (!released) {
+        released = true;
+        opening--;
+      }
+    };
+  };
   const readBytes = Math.min(hostInputBytes, Math.max(0, Math.floor((hostResponseBytes - 128) / 4) * 3));
   const readFile = function* (path: string, cap: number): VfsOperation<Uint8Array> {
-    try { return yield* readAll(vfs, path, cap, checkpoint); }
+    try { return yield* readAll(vfs, path, cap, checkpoint, reserveHandle); }
     catch (error) {
       if (error instanceof RangeError) throw vfsFailure(new VfsError("EFBIG"), "open", path);
       throw error;
@@ -603,12 +626,12 @@ function createVfsDispatcher(vfs: BoundVfs, cwd: string, hostInputBytes: number,
       }
       case "writeFile": {
         const path = absolute(args?.path);
-        yield* remapHostFailure(() => writeAll(vfs, path, decodeBase64(args?.data, hostInputBytes), false, checkpoint), "open", path);
+        yield* remapHostFailure(() => writeAll(vfs, path, decodeBase64(args?.data, hostInputBytes), false, checkpoint, reserveHandle), "open", path);
         return null;
       }
       case "appendFile": {
         const path = absolute(args?.path);
-        yield* remapHostFailure(() => writeAll(vfs, path, decodeBase64(args?.data, hostInputBytes), true, checkpoint), "open", path);
+        yield* remapHostFailure(() => writeAll(vfs, path, decodeBase64(args?.data, hostInputBytes), true, checkpoint, reserveHandle), "open", path);
         return null;
       }
       case "mkdir": {
@@ -719,7 +742,7 @@ function createVfsDispatcher(vfs: BoundVfs, cwd: string, hostInputBytes: number,
         const source = absolute(args?.src);
         const destination = absolute(args?.dest);
         const data = yield* remapHostFailure(() => readFile(source, hostInputBytes), "copyfile", source);
-        yield* remapHostFailure(() => writeAll(vfs, destination, data, false, checkpoint), "copyfile", destination);
+        yield* remapHostFailure(() => writeAll(vfs, destination, data, false, checkpoint, reserveHandle), "copyfile", destination);
         return null;
       }
       default: throw invalidVfsCall("tinysandbox");
@@ -1137,8 +1160,8 @@ export async function createEngine(wasm: BufferSource | WebAssembly.Module): Pro
       if (cleanupExpired) {
         return { exitCode: 124, stdout: "", stderr: `js: ${cancellationMessage()}\n`, initialWasmMemoryBytes: QUICKJS_INITIAL_MEMORY_BYTES, peakWasmMemoryBytes: memory.buffer.byteLength };
       }
-      if (cleanupFailure !== undefined && exitCode === 0) {
-        exitCode = 1;
+      if (cleanupFailure !== undefined) {
+        if (exitCode === 0) exitCode = 1;
         stderr.push(encoder.encode(`js: ${jsonError(cleanupFailure).message}\n`));
         stderrLength = stderr.reduce((total, chunk) => total + chunk.length, 0);
       }

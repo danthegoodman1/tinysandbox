@@ -26,7 +26,7 @@ network, process, or environment capability; time comes from one explicit import
 - QuickJS stack limit: 786,432 bytes (`768 KiB`), leaving headroom inside the linked 1 MiB C stack
 - QuickJS sources linked: `quickjs.c`, `dtoa.c`, `libregexp.c`, `libunicode.c`
 - Tinysandbox shim: `src/js/quickjs_shim.c`
-- Artifact: 641,503 bytes, SHA-256 `887ea1e9369c5b1957252c06919a3b9aa9674a94701c0420b0ae67034980af60`
+- Artifact: 641,535 bytes, SHA-256 `e85246e416c7a4ee020b7ae037d2b550dff1f7f5b1daef1f7e7e28daca0cea43`
 - Initial linear memory: 19 WebAssembly pages, 1,245,184 bytes (1.1875 MiB)
 
 Inspect the artifact without installing `wasm-tools` or another package:

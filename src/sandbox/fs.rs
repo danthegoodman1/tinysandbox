@@ -466,6 +466,17 @@ impl Fs {
         Box::pin(FsStreamReader::new(self.clone(), handle))
     }
 
+    pub(crate) fn execution_control(&self) -> Option<Arc<ExecutionControl>> {
+        self.handles.control.clone()
+    }
+
+    #[cfg(feature = "js")]
+    pub(crate) fn record_peak_wasm_memory(&self, bytes: usize) {
+        if let Some(control) = &self.handles.control {
+            control.record_peak_wasm_memory(bytes);
+        }
+    }
+
     async fn dispatch_path<R, F>(&self, path: &str, op: F) -> VfsResult<R>
     where
         R: Send + 'static,
@@ -655,6 +666,14 @@ fn cleanup_handle(
 }
 
 type ReadAtFuture = Pin<Box<dyn Future<Output = VfsResult<(Vec<u8>, usize)>> + Send>>;
+type CloseFuture = Pin<Box<dyn Future<Output = VfsResult<()>> + Send>>;
+
+enum ReaderState {
+    Idle,
+    Reading(ReadAtFuture),
+    Closing(CloseFuture),
+    Closed,
+}
 
 struct FsStreamReader {
     fs: Fs,
@@ -662,7 +681,7 @@ struct FsStreamReader {
     offset: u64,
     pending: Vec<u8>,
     pending_start: usize,
-    in_flight: Option<ReadAtFuture>,
+    state: ReaderState,
 }
 
 impl FsStreamReader {
@@ -673,11 +692,12 @@ impl FsStreamReader {
             offset: 0,
             pending: Vec::new(),
             pending_start: 0,
-            in_flight: None,
+            state: ReaderState::Idle,
         }
     }
 
-    fn close_handle(&mut self) {
+    fn abandon_handle(&mut self) {
+        self.state = ReaderState::Closed;
         let Some(handle) = self.handle.take() else {
             return;
         };
@@ -697,7 +717,7 @@ impl FsStreamReader {
 
 impl Drop for FsStreamReader {
     fn drop(&mut self) {
-        self.close_handle();
+        self.abandon_handle();
     }
 }
 
@@ -716,44 +736,62 @@ impl AsyncRead for FsStreamReader {
         }
 
         loop {
-            if this.in_flight.is_none() {
-                let Some(handle) = this.handle else {
-                    return Poll::Ready(Ok(()));
-                };
-                let fs = this.fs.clone();
-                let offset = this.offset;
-                this.in_flight = Some(Box::pin(async move {
-                    fs.read_at(handle, offset, vec![0; STREAM_CHUNK_BYTES])
-                        .await
-                }));
-            }
-
-            let result = {
-                let future = this.in_flight.as_mut().expect("future was just installed");
-                match future.as_mut().poll(cx) {
+            match &mut this.state {
+                ReaderState::Closed => return Poll::Ready(Ok(())),
+                ReaderState::Closing(future) => match future.as_mut().poll(cx) {
                     Poll::Pending => return Poll::Pending,
-                    Poll::Ready(result) => result,
+                    Poll::Ready(result) => {
+                        this.handle = None;
+                        this.state = ReaderState::Closed;
+                        return Poll::Ready(result.map_err(io::Error::other));
+                    }
+                },
+                ReaderState::Idle => {
+                    let Some(handle) = this.handle else {
+                        this.state = ReaderState::Closed;
+                        return Poll::Ready(Ok(()));
+                    };
+                    let fs = this.fs.clone();
+                    let offset = this.offset;
+                    this.state = ReaderState::Reading(Box::pin(async move {
+                        fs.read_at(handle, offset, vec![0; STREAM_CHUNK_BYTES])
+                            .await
+                    }));
                 }
-            };
-            this.in_flight = None;
+                ReaderState::Reading(future) => {
+                    let result = match future.as_mut().poll(cx) {
+                        Poll::Pending => return Poll::Pending,
+                        Poll::Ready(result) => result,
+                    };
+                    this.state = ReaderState::Idle;
 
-            let (mut bytes, n) = match result {
-                Ok(result) => result,
-                Err(err) => {
-                    this.close_handle();
-                    return Poll::Ready(Err(io::Error::other(err)));
+                    let (mut bytes, n) = match result {
+                        Ok(result) => result,
+                        Err(err) => {
+                            this.abandon_handle();
+                            return Poll::Ready(Err(io::Error::other(err)));
+                        }
+                    };
+                    if n == 0 {
+                        if let Some(handle) = this.handle {
+                            let fs = this.fs.clone();
+                            this.state =
+                                ReaderState::Closing(Box::pin(
+                                    async move { fs.close(handle).await },
+                                ));
+                            continue;
+                        }
+                        this.state = ReaderState::Closed;
+                        return Poll::Ready(Ok(()));
+                    }
+                    bytes.truncate(n);
+                    this.offset = this.offset.saturating_add(n as u64);
+                    this.pending = bytes;
+                    this.pending_start = 0;
+                    if this.copy_pending(buf) {
+                        return Poll::Ready(Ok(()));
+                    }
                 }
-            };
-            if n == 0 {
-                this.close_handle();
-                return Poll::Ready(Ok(()));
-            }
-            bytes.truncate(n);
-            this.offset = this.offset.saturating_add(n as u64);
-            this.pending = bytes;
-            this.pending_start = 0;
-            if this.copy_pending(buf) {
-                return Poll::Ready(Ok(()));
             }
         }
     }

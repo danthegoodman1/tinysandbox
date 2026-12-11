@@ -186,44 +186,6 @@ impl Sandbox {
                 let pools: JsExternal = options.get_named_property("pools")?;
                 builder = builder.pools(Arc::clone(&pools.get_value::<PoolsExternal>()?.inner));
             }
-            if let Some(env) = get_optional_object(&options, "env")? {
-                for key in Object::keys(&env)? {
-                    let value: String = env.get_named_property(&key)?;
-                    builder = builder.env(key, value);
-                }
-            }
-            if let Some(cwd) = get_optional::<String>(&options, "cwd")? {
-                builder = builder.cwd(cwd);
-            }
-            if let Some(persist) = get_optional::<bool>(&options, "persistSession")? {
-                builder = builder.persist_session(persist);
-            }
-            if let Some(globals) = get_optional_object(&options, "globals")? {
-                js_globals = js_globals_from_object(&globals)?;
-            }
-            if let Some(js_prelude) = get_optional::<String>(&options, "jsPrelude")? {
-                builder = builder.js_prelude(js_prelude);
-            }
-            if options.has_named_property("fetch")? {
-                let fetch: Function<
-                    '_,
-                    FnArgs<(FetchRequest, NativeHostContext)>,
-                    Promise<FetchCallbackResponse>,
-                > = options.get_named_property("fetch")?;
-                let callback = Arc::new(
-                    fetch
-                        .build_threadsafe_function::<(FetchRequest, HostContext)>()
-                        .callee_handled::<false>()
-                        .weak::<true>()
-                        .build_callback(|ctx| {
-                            Ok((ctx.value.0, NativeHostContext::new(ctx.value.1)).into())
-                        })?,
-                );
-                builder = builder.fetch_with_context(move |request, context| {
-                    let callback = Arc::clone(&callback);
-                    async move { call_js_fetch(callback, request, context).await }
-                });
-            }
             if let Some(mounts) = get_optional_object(&options, "mounts")? {
                 builder = builder.clear_mounts();
                 for name in Object::keys(&mounts)? {
@@ -270,8 +232,54 @@ impl Sandbox {
                     builder = builder.mount_arc(name, vfs);
                 }
             }
+            if let Some(env) = get_optional_object(&options, "env")? {
+                for key in Object::keys(&env)? {
+                    let value: String = env.get_named_property(&key)?;
+                    builder = builder.env(key, value);
+                }
+            }
+            if let Some(cwd) = get_optional::<String>(&options, "cwd")? {
+                builder = builder.cwd(cwd);
+            }
+            if let Some(persist) = get_optional::<bool>(&options, "persistSession")? {
+                builder = builder.persist_session(persist);
+            }
+            if let Some(globals) = get_optional_object(&options, "globals")? {
+                js_globals = js_globals_from_object(&globals)?;
+            }
+            if let Some(js_prelude) = get_optional::<String>(&options, "jsPrelude")? {
+                builder = builder.js_prelude(js_prelude);
+            }
+            if options.has_named_property("fetch")? {
+                let fetch: Function<
+                    '_,
+                    FnArgs<(FetchRequest, NativeHostContext)>,
+                    Promise<FetchCallbackResponse>,
+                > = options.get_named_property("fetch")?;
+                let callback = Arc::new(
+                    fetch
+                        .build_threadsafe_function::<(FetchRequest, HostContext)>()
+                        .callee_handled::<false>()
+                        .weak::<true>()
+                        .build_callback(|ctx| {
+                            Ok((ctx.value.0, NativeHostContext::new(ctx.value.1)).into())
+                        })?,
+                );
+                builder = builder.fetch_with_context(move |request, context| {
+                    let callback = Arc::clone(&callback);
+                    async move { call_js_fetch(callback, request, context).await }
+                });
+            }
             if let Some(commands) = get_optional_object(&options, "commands")? {
                 for name in Object::keys(&commands)? {
+                    if tinysandbox::sandbox::SandboxBuilder::is_reserved_command(&name) {
+                        return Err(Error::new(
+                            Status::InvalidArg,
+                            format!(
+                                "cannot register reserved shell builtin '{name}'; cd, export, and unset are interpreted by the shell"
+                            ),
+                        ));
+                    }
                     let callback: Function<
                         '_,
                         FnArgs<(CommandCall, NativeHostContext)>,

@@ -426,12 +426,13 @@ fn jq_cmd(ctx: CommandContext) -> CommandFuture {
             .and_then(|remaining| Instant::now().checked_add(remaining))
             .unwrap_or_else(Instant::now);
         let (tx, mut rx) = mpsc::channel(4);
+        let control = fs.execution_control();
         let worker = std::thread::Builder::new()
             .name("tinysandbox-jq".into())
             .stack_size(jq_runtime::WORKER_STACK_BYTES)
             .spawn(move || {
                 let _permit = permit;
-                jq_runtime::run(options, inputs, tx, deadline, cancelled, limits);
+                jq_runtime::run(options, inputs, tx, deadline, cancelled, limits, control);
             });
         if let Err(err) = worker {
             let _ = stderr

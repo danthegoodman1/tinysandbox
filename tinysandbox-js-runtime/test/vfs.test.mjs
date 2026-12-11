@@ -674,3 +674,46 @@ test("Vfs calls get a context whose signal outlives the guest until the run stop
   assert.equal(entry.handles.size, 0);
 });
 
+test("readFile/writeFile respect hex and base64 encodings, maxOpenFiles, and nonzero teardown errors", async () => {
+  const vfs = new TestVfs({});
+  const encoded = await engine.runCode(`
+    const fs = require("fs");
+    fs.writeFileSync("/a", "68656c6c6f", "hex");
+    fs.writeFileSync("/b", "d29ybGQ=", { encoding: "base64" });
+    console.log(fs.readFileSync("/a", "hex"), fs.readFileSync("/a", "base64"), fs.readFileSync("/b", "utf8"));
+  `, { vfs });
+  assert.equal(encoded.exitCode, 0, encoded.stderr);
+  assert.equal(encoded.stdout, "68656c6c6f aGVsbG8= world\n");
+
+  const limited = await engine.runCode(`
+    const fs = require("fs");
+    const fd = fs.openSync("/a", "r");
+    try {
+      fs.readFileSync("/a", "utf8");
+      console.log("UNEXPECTED");
+    } catch (err) {
+      console.log(err.code);
+    }
+    try {
+      fs.writeFileSync("/c", "hi");
+      console.log("UNEXPECTED");
+    } catch (err) {
+      console.log(err.code);
+    }
+    fs.closeSync(fd);
+    console.log(fs.readFileSync("/a", "utf8"));
+  `, { vfs, maxOpenFiles: 1 });
+  assert.equal(limited.exitCode, 0, limited.stderr);
+  assert.equal(limited.stdout, "ENOSPC\nENOSPC\nhello\n");
+
+  const failing = new CommittingVfs({ "/out/.keep": "" }, "ENOSPC");
+  const nonzero = await engine.runCode(`
+    const fs = require("fs");
+    const fd = fs.openSync("/out/x.txt", "w");
+    fs.writeSync(fd, "data", 0);
+    process.exit(7);
+  `, { vfs: failing });
+  assert.equal(nonzero.exitCode, 7);
+  assert.match(nonzero.stderr, /no space left on device/);
+});
+

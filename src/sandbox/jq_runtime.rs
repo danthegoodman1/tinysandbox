@@ -12,6 +12,7 @@ use wasmtime::{
 };
 
 use super::command::{CommandResult, Limits};
+use super::control::ExecutionControl;
 use super::fs::STREAM_CHUNK_BYTES;
 use super::jq_protocol::{JqInputSource, JqOptions, JqRequest};
 use crate::wasm::EPOCH_TICK;
@@ -63,6 +64,7 @@ struct State {
     cancelled: Arc<AtomicBool>,
     memory_limit: usize,
     peak_memory: usize,
+    control: Option<Arc<ExecutionControl>>,
     memory_exceeded: bool,
     io_runtime: OnceLock<tokio::runtime::Runtime>,
 }
@@ -89,6 +91,9 @@ impl ResourceLimiter for State {
             return Err(wasmtime::Error::msg("jq memory limit exceeded"));
         }
         self.peak_memory = self.peak_memory.max(desired);
+        if let Some(control) = &self.control {
+            control.record_peak_wasm_memory(desired);
+        }
         Ok(true)
     }
 
@@ -120,6 +125,7 @@ pub(crate) fn run(
     deadline: Instant,
     cancelled: Arc<AtomicBool>,
     limits: Limits,
+    control: Option<Arc<ExecutionControl>>,
 ) {
     let result = run_inner(
         options,
@@ -128,6 +134,7 @@ pub(crate) fn run(
         deadline,
         Arc::clone(&cancelled),
         limits,
+        control,
     );
     let (result, error) = match result {
         Ok(result) => result,
@@ -162,6 +169,7 @@ fn run_inner(
     deadline: Instant,
     cancelled: Arc<AtomicBool>,
     limits: Limits,
+    control: Option<Arc<ExecutionControl>>,
 ) -> wasmtime::Result<(CommandResult, Option<String>)> {
     if cancelled.load(Ordering::Acquire) || Instant::now() >= deadline {
         return Ok((CommandResult::new(124), None));
@@ -188,6 +196,7 @@ fn run_inner(
             cancelled,
             memory_limit: limits.jq_memory_bytes,
             peak_memory: 0,
+            control,
             memory_exceeded: false,
             io_runtime: OnceLock::new(),
         },
@@ -433,6 +442,7 @@ mod tests {
                     Instant::now() + Duration::from_secs(60),
                     worker_cancelled,
                     Limits::default(),
+                    None,
                 );
             })
             .unwrap();
@@ -481,6 +491,7 @@ mod tests {
                     Instant::now() + Duration::from_millis(100),
                     Arc::new(AtomicBool::new(false)),
                     Limits::default(),
+                    None,
                 );
                 finished.send(()).unwrap();
             })

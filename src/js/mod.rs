@@ -25,6 +25,7 @@
 
 use std::collections::BTreeMap;
 use std::future::Future;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -268,12 +269,13 @@ struct JsRunResult {
 }
 
 fn run_quickjs(config: JsRunConfig) -> JsRunResult {
-    match run_quickjs_inner(config) {
+    let peak = Arc::new(AtomicUsize::new(0));
+    match run_quickjs_inner(config, Arc::clone(&peak)) {
         Ok(result) => result,
         Err(err) if is_epoch_timeout(&err) => JsRunResult {
             exit_code: 124,
             stderr: b"js: command timed out\n".to_vec(),
-            peak_wasm_memory_bytes: 0,
+            peak_wasm_memory_bytes: peak.load(Ordering::Relaxed),
         },
         Err(err)
             if err
@@ -283,18 +285,21 @@ fn run_quickjs(config: JsRunConfig) -> JsRunResult {
             JsRunResult {
                 exit_code: 141,
                 stderr: Vec::new(),
-                peak_wasm_memory_bytes: 0,
+                peak_wasm_memory_bytes: peak.load(Ordering::Relaxed),
             }
         }
         Err(err) => JsRunResult {
             exit_code: 1,
             stderr: format!("js: {err}\n").into_bytes(),
-            peak_wasm_memory_bytes: 0,
+            peak_wasm_memory_bytes: peak.load(Ordering::Relaxed),
         },
     }
 }
 
-fn run_quickjs_inner(config: JsRunConfig) -> wasmtime::Result<JsRunResult> {
+fn run_quickjs_inner(
+    config: JsRunConfig,
+    peak_memory_bytes: Arc<AtomicUsize>,
+) -> wasmtime::Result<JsRunResult> {
     let JsRunConfig {
         invocation,
         env,
@@ -337,6 +342,7 @@ fn run_quickjs_inner(config: JsRunConfig) -> wasmtime::Result<JsRunResult> {
             limits,
             output,
             started,
+            peak_memory_bytes,
         }),
     );
     store.limiter(|state| &mut state.limiter);
@@ -374,7 +380,6 @@ fn run_quickjs_inner(config: JsRunConfig) -> wasmtime::Result<JsRunResult> {
     }
 
     let alloc = instance.get_typed_func::<i32, i32>(&mut store, "tinysandbox_alloc")?;
-    let free = instance.get_typed_func::<i32, ()>(&mut store, "tinysandbox_free")?;
     let run = instance.get_typed_func::<(i32, i32, i32), i32>(&mut store, "tinysandbox_run")?;
     let timer_delay = instance.get_typed_func::<(), i32>(&mut store, "tinysandbox_timer_delay")?;
     let wake = instance.get_typed_func::<(), i32>(&mut store, "tinysandbox_wake")?;
@@ -407,7 +412,7 @@ fn run_quickjs_inner(config: JsRunConfig) -> wasmtime::Result<JsRunResult> {
             return Ok(JsRunResult {
                 exit_code: 1,
                 stderr: b"js: wasm memory limit exceeded\n".to_vec(),
-                peak_wasm_memory_bytes: store.data().limiter.peak_memory_bytes,
+                peak_wasm_memory_bytes: store.data().limiter.peak(),
             });
         }
         Err(err) => {
@@ -420,19 +425,10 @@ fn run_quickjs_inner(config: JsRunConfig) -> wasmtime::Result<JsRunResult> {
             return Err(err);
         }
     };
-    if store.data().timed_out
-        || store.data().fs.is_cancelled()
-        || store.data().remaining_wall_time().is_zero()
-    {
+    if store.data().timed_out || store.data().fs.is_cancelled() {
         return Err(Trap::Interrupt.into());
     }
-    free.call(&mut store, ptr)?;
 
-    // Reaching here means the guest ran to its own end. The exit status is the
-    // script's to choose, and a descriptor it closed itself already committed
-    // regardless of it; keying durability on the status would split one run's
-    // writes between committed and discarded. Rollback belongs to the paths
-    // above and to Drop, which cover the runs the host cut short.
     // Reaching here means the guest ran to its own end. The exit status is the
     // script's to choose, and a descriptor it closed itself already committed
     // regardless of it; keying durability on the status would split one run's
@@ -443,7 +439,7 @@ fn run_quickjs_inner(config: JsRunConfig) -> wasmtime::Result<JsRunResult> {
     Ok(JsRunResult {
         exit_code,
         stderr: Vec::new(),
-        peak_wasm_memory_bytes: state.limiter.peak_memory_bytes,
+        peak_wasm_memory_bytes: state.limiter.peak(),
     })
 }
 
@@ -553,6 +549,7 @@ struct HostStateConfig {
     limits: JsRuntimeLimits,
     output: mpsc::Sender<OutputChunk>,
     started: Instant,
+    peak_memory_bytes: Arc<AtomicUsize>,
 }
 
 impl HostState {
@@ -566,7 +563,9 @@ impl HostState {
             limits,
             output,
             started,
+            peak_memory_bytes,
         } = config;
+        let limiter = WasmLimiter::new(limits.wasm_memory_bytes, peak_memory_bytes, fs.clone());
         Self {
             fs,
             runtime,
@@ -577,7 +576,7 @@ impl HostState {
             response: Vec::new(),
             fds: BTreeMap::new(),
             next_fd: 3,
-            limiter: WasmLimiter::new(limits.wasm_memory_bytes),
+            limiter,
             fetch_response_bytes: limits.fetch_response_bytes,
             host_response_bytes: limits.host_response_bytes,
             host_input_bytes: limits.host_input_bytes,
@@ -690,7 +689,8 @@ struct OpenFile {
 
 struct WasmLimiter {
     max_memory_bytes: usize,
-    peak_memory_bytes: usize,
+    peak_memory_bytes: Arc<AtomicUsize>,
+    fs: Fs,
     limit_exceeded: bool,
 }
 
@@ -772,16 +772,22 @@ fn bounded_json(value: &impl Serialize, cap: usize) -> serde_json::Result<Vec<u8
 }
 
 impl WasmLimiter {
-    fn new(max_memory_bytes: usize) -> Self {
+    fn new(max_memory_bytes: usize, peak_memory_bytes: Arc<AtomicUsize>, fs: Fs) -> Self {
         Self {
             max_memory_bytes,
-            peak_memory_bytes: 0,
+            peak_memory_bytes,
+            fs,
             limit_exceeded: false,
         }
     }
 
     fn record_peak(&mut self, bytes: usize) {
-        self.peak_memory_bytes = self.peak_memory_bytes.max(bytes);
+        self.peak_memory_bytes.fetch_max(bytes, Ordering::Relaxed);
+        self.fs.record_peak_wasm_memory(bytes);
+    }
+
+    fn peak(&self) -> usize {
+        self.peak_memory_bytes.load(Ordering::Relaxed)
     }
 }
 
