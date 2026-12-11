@@ -91,7 +91,10 @@ pub(crate) fn compile_with_vars(
 }
 
 fn validate_filter_policy(filter: &str) -> Result<(), JqError> {
-    validate_filter_source(filter)?;
+    let saw_def_keyword = validate_filter_source(filter)?;
+    if !saw_def_keyword {
+        return Ok(());
+    }
 
     let Some(term) = jaq_core::load::parse(filter, |parser| parser.term()) else {
         return Ok(());
@@ -114,7 +117,9 @@ enum FilterDelimiter {
 
 // jaq's parser recurses on prefix terms and operator chains as well as grouped
 // delimiters, so the preflight bounds total significant syntax before parsing.
-fn validate_filter_source(filter: &str) -> Result<(), JqError> {
+// Returns true when an identifier token equal to `def` appeared outside
+// strings/comments so the caller only runs the AST user-def check when needed.
+fn validate_filter_source(filter: &str) -> Result<bool, JqError> {
     if filter.len() > MAX_JQ_FILTER_SOURCE_BYTES {
         return Err(JqError::Compile(format!(
             "jq filter source exceeds maximum size {MAX_JQ_FILTER_SOURCE_BYTES} bytes"
@@ -123,6 +128,7 @@ fn validate_filter_source(filter: &str) -> Result<(), JqError> {
 
     let mut stack = Vec::new();
     let mut syntax_tokens = 0;
+    let mut saw_def_keyword = false;
     let mut in_string = false;
     let mut escaped = false;
     let mut in_comment = false;
@@ -206,9 +212,13 @@ fn validate_filter_source(filter: &str) -> Result<(), JqError> {
             }
             byte if is_jq_ident_start(byte) => {
                 bump_filter_syntax_token(&mut syntax_tokens)?;
+                let start = i;
                 i += 1;
                 while i < bytes.len() && is_jq_ident_continue(bytes[i]) {
                     i += 1;
+                }
+                if &bytes[start..i] == b"def" {
+                    saw_def_keyword = true;
                 }
             }
             byte if byte.is_ascii_digit() => {
@@ -225,7 +235,7 @@ fn validate_filter_source(filter: &str) -> Result<(), JqError> {
         }
     }
 
-    Ok(())
+    Ok(saw_def_keyword)
 }
 
 fn push_filter_delimiter(
@@ -575,15 +585,20 @@ mod tests {
 
     #[test]
     fn rejects_user_defined_filters() {
-        let Err(err) = compile_with_vars("def f: f + 1; f", &[]) else {
-            panic!("user-defined jq filter unexpectedly compiled");
-        };
-        assert_eq!(
-            err,
-            JqError::Compile(
-                "user-defined jq functions are not supported in tinysandbox".to_owned()
-            )
-        );
+        for filter in ["def f: f + 1; f", r#""\(def f: 1; f)""#] {
+            let Err(err) = compile_with_vars(filter, &[]) else {
+                panic!("user-defined jq filter unexpectedly compiled: {filter}");
+            };
+            assert_eq!(
+                err,
+                JqError::Compile(
+                    "user-defined jq functions are not supported in tinysandbox".to_owned()
+                )
+            );
+        }
+        // Field accesses or keys named `def` are allowed.
+        assert_eq!(eval(".def", json!({ "def": 42 })), vec![json!(42)]);
+        assert_eq!(eval("{ def: . }", json!(7)), vec![json!({ "def": 7 })]);
     }
 
     #[test]

@@ -14,19 +14,20 @@
 //! file paths (`ls file///`) are accepted because VFS path normalization
 //! strips them, where POSIX would fail with ENOTDIR.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
-use std::io;
+use std::io::{self, Write as _};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use regex::{Captures, Regex, RegexBuilder};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::mpsc;
+use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt, BufWriter};
 
-use super::jq_protocol::{JqInputSource, parse_jq_args};
-use super::jq_runtime::{self, JqStreamMessage};
+use super::jq_protocol::{
+    JqInputSource, JqJsonDepthError, parse_jq_args, validate_jq_json_nesting,
+};
+use super::jq_runtime::{self, JqStreamCancel, JqStreamMessage};
 use crate::sandbox::command::{
     BoxAsyncRead, BoxAsyncWrite, Command, CommandContext, CommandFuture, CommandResult,
 };
@@ -35,7 +36,6 @@ use crate::vfs::{DirEntry, Errno, FileType, Metadata, OpenMode, VfsError};
 
 const MAX_STREAM_LINE_BYTES: usize = 1024 * 1024;
 const LINE_TOO_LONG: &str = "line too long";
-const MAX_JQ_JSON_NESTING: usize = 1024;
 // Independent from JS admission: each isolated evaluator retains its slot
 // until its worker exits. Collect bounded stdin before
 // admission so a queued downstream jq can drain an admitted producer's pipe.
@@ -99,12 +99,12 @@ struct CatState {
 }
 
 struct JqCancelOnDrop {
-    cancelled: Arc<AtomicBool>,
+    cancel: JqStreamCancel,
 }
 
 impl Drop for JqCancelOnDrop {
     fn drop(&mut self) {
-        self.cancelled.store(true, Ordering::Relaxed);
+        self.cancel.cancel();
     }
 }
 
@@ -113,17 +113,6 @@ enum JqInputError {
     Vfs { path: String, err: VfsError },
     Read { path: String, err: io::Error },
     JsonDepth { path: String, err: JqJsonDepthError },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct JqJsonDepthError {
-    max: usize,
-}
-
-impl std::fmt::Display for JqJsonDepthError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "JSON nesting exceeds maximum depth {}", self.max)
-    }
 }
 
 fn cat_transform(data: &[u8], flags: &CatFlags, state: &mut CatState, out: &mut Vec<u8>) {
@@ -154,7 +143,7 @@ fn cat_transform(data: &[u8], flags: &CatFlags, state: &mut CatState, out: &mut 
         };
         if numbered {
             state.line += 1;
-            out.extend_from_slice(format!("{:>6}\t", state.line).as_bytes());
+            let _ = write!(out, "{:>6}\t", state.line);
         }
         if flags.show_tabs {
             for &b in content {
@@ -189,55 +178,110 @@ fn cat(ctx: CommandContext) -> CommandFuture {
             ..
         } = ctx;
         let mut flags = CatFlags::default();
-        let mut paths = Vec::new();
-        for arg in args {
-            if arg.starts_with('-') && arg != "-" {
-                for flag in arg.chars().skip(1) {
-                    match flag {
-                        'n' => flags.number = true,
-                        'b' => flags.number_nonblank = true,
-                        's' => flags.squeeze = true,
-                        'E' => flags.show_ends = true,
-                        'T' => flags.show_tabs = true,
-                        _ => return unsupported("cat", &format!("-{flag}"), &mut stderr).await,
-                    }
-                }
-            } else {
-                paths.push(arg);
+        let mut paths = match parse_short_flags("cat", args, &mut stderr, 1, |flag| match flag {
+            'n' => {
+                flags.number = true;
+                true
             }
-        }
+            'b' => {
+                flags.number_nonblank = true;
+                true
+            }
+            's' => {
+                flags.squeeze = true;
+                true
+            }
+            'E' => {
+                flags.show_ends = true;
+                true
+            }
+            'T' => {
+                flags.show_tabs = true;
+                true
+            }
+            _ => false,
+        })
+        .await
+        {
+            Ok(paths) => paths,
+            Err(result) => return result,
+        };
         if paths.is_empty() {
             paths.push("-".to_string());
         }
 
         let mut state = CatState::default();
         let mut exit = 0;
-        for path in paths {
-            if path == "-" {
-                if let Err(err) = cat_stream(&mut stdin, &mut stdout, &flags, &mut state).await {
-                    if report_stream_error(&mut stderr, "cat", &path, err).await {
-                        exit = 1;
-                        continue;
+        if flags.plain() {
+            for path in paths {
+                if path == "-" {
+                    if let Err(err) = cat_stream_plain(&mut stdin, &mut stdout).await {
+                        if report_stream_error(&mut stderr, "cat", &path, err).await {
+                            exit = 1;
+                            continue;
+                        }
+                        return CommandResult::failure();
                     }
-                    return CommandResult::failure();
-                }
-            } else {
-                match fs.stream_reader(&path).await {
-                    Ok(mut reader) => {
-                        if let Err(err) =
-                            cat_stream(&mut reader, &mut stdout, &flags, &mut state).await
-                        {
-                            if report_stream_error(&mut stderr, "cat", &path, err).await {
-                                exit = 1;
-                                continue;
+                } else {
+                    match fs.stream_reader(&path).await {
+                        Ok(mut reader) => {
+                            if let Err(err) = cat_stream_plain(&mut reader, &mut stdout).await {
+                                if report_stream_error(&mut stderr, "cat", &path, err).await {
+                                    exit = 1;
+                                    continue;
+                                }
+                                return CommandResult::failure();
                             }
-                            return CommandResult::failure();
+                        }
+                        Err(err) => {
+                            exit = 1;
+                            write_vfs_error(&mut stderr, "cat", &path, err).await;
                         }
                     }
-                    Err(err) => {
-                        exit = 1;
-                        write_vfs_error(&mut stderr, "cat", &path, err).await;
+                }
+            }
+        } else {
+            let mut stdout = BufWriter::with_capacity(STREAM_CHUNK_BYTES, stdout);
+            for path in paths {
+                if path == "-" {
+                    if let Err(err) =
+                        cat_stream_transformed(&mut stdin, &mut stdout, &flags, &mut state).await
+                    {
+                        let _ = stdout.flush().await;
+                        if report_stream_error(&mut stderr, "cat", &path, err).await {
+                            exit = 1;
+                            continue;
+                        }
+                        return CommandResult::failure();
                     }
+                } else {
+                    match fs.stream_reader(&path).await {
+                        Ok(mut reader) => {
+                            if let Err(err) =
+                                cat_stream_transformed(&mut reader, &mut stdout, &flags, &mut state)
+                                    .await
+                            {
+                                let _ = stdout.flush().await;
+                                if report_stream_error(&mut stderr, "cat", &path, err).await {
+                                    exit = 1;
+                                    continue;
+                                }
+                                return CommandResult::failure();
+                            }
+                        }
+                        Err(err) => {
+                            let _ = stdout.flush().await;
+                            exit = 1;
+                            write_vfs_error(&mut stderr, "cat", &path, err).await;
+                        }
+                    }
+                }
+            }
+            if let Err(err) = stdout.flush().await {
+                if report_stream_error(&mut stderr, "cat", "-", err).await {
+                    exit = 1;
+                } else {
+                    return CommandResult::failure();
                 }
             }
         }
@@ -245,28 +289,29 @@ fn cat(ctx: CommandContext) -> CommandFuture {
     })
 }
 
-async fn cat_stream(
+async fn cat_stream_plain(reader: &mut BoxAsyncRead, stdout: &mut BoxAsyncWrite) -> io::Result<()> {
+    let mut buf = vec![0; STREAM_CHUNK_BYTES];
+    loop {
+        tokio::task::yield_now().await;
+        let n = reader.read(&mut buf).await?;
+        if n == 0 {
+            return Ok(());
+        }
+        stdout.write_all(&buf[..n]).await?;
+    }
+}
+
+async fn cat_stream_transformed<W: AsyncWrite + Unpin>(
     reader: &mut BoxAsyncRead,
-    stdout: &mut BoxAsyncWrite,
+    stdout: &mut W,
     flags: &CatFlags,
     state: &mut CatState,
 ) -> io::Result<()> {
-    let mut buf = vec![0; 64 * 1024];
-    if flags.plain() {
-        loop {
-            tokio::task::yield_now().await;
-            let n = reader.read(&mut buf).await?;
-            if n == 0 {
-                return Ok(());
-            }
-            stdout.write_all(&buf[..n]).await?;
-        }
-    }
-
     let mut pending = LineBuffer::default();
-    while let Some(line) = read_line(reader, &mut pending).await? {
-        let mut out = Vec::new();
-        cat_transform(&line, flags, state, &mut out);
+    let mut out = Vec::new();
+    while let Some(line) = pending.next_line(reader).await? {
+        out.clear();
+        cat_transform(line, flags, state, &mut out);
         stdout.write_all(&out).await?;
     }
     Ok(())
@@ -326,8 +371,8 @@ fn pwd(ctx: CommandContext) -> CommandFuture {
             mut stderr,
             ..
         } = ctx;
-        if let Some(flag) = unsupported_flag(&args) {
-            return unsupported("pwd", flag, &mut stderr).await;
+        if let Err(result) = parse_short_flags("pwd", args, &mut stderr, 1, |_| false).await {
+            return result;
         }
         if stdout
             .write_all(format!("{cwd}\n").as_bytes())
@@ -413,26 +458,23 @@ fn jq_cmd(ctx: CommandContext) -> CommandFuture {
         if fs.checkpoint().await.is_err() {
             return CommandResult::new(124);
         }
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let _cancel_on_drop = JqCancelOnDrop {
-            cancelled: Arc::clone(&cancelled),
-        };
-        if fs.checkpoint().await.is_err() {
-            return CommandResult::new(124);
-        }
         let deadline = fs
             .remaining_wall_time()
             .or(Some(limits.wall_time))
             .and_then(|remaining| Instant::now().checked_add(remaining))
             .unwrap_or_else(Instant::now);
-        let (tx, mut rx) = mpsc::channel(4);
-        let worker = std::thread::Builder::new()
-            .name("tinysandbox-jq".into())
-            .stack_size(jq_runtime::WORKER_STACK_BYTES)
-            .spawn(move || {
-                let _permit = permit;
-                jq_runtime::run(options, inputs, tx, deadline, cancelled, limits);
-            });
+        let (tx, mut rx, cancel) = jq_runtime::stream_channel(8);
+        let _cancel_on_drop = JqCancelOnDrop {
+            cancel: cancel.clone(),
+        };
+        if fs.checkpoint().await.is_err() {
+            return CommandResult::new(124);
+        }
+        let control = fs.execution_control();
+        let worker = fs.pools().spawn_jq_worker(Box::new(move || {
+            let _permit = permit;
+            jq_runtime::run(options, inputs, tx, deadline, cancel, limits, control);
+        }));
         if let Err(err) = worker {
             let _ = stderr
                 .write_all(format!("jq: could not start worker: {err}\n").as_bytes())
@@ -478,30 +520,33 @@ fn ls(ctx: CommandContext) -> CommandFuture {
         let CommandContext {
             args,
             fs,
-            mut stdout,
+            stdout,
             mut stderr,
             ..
         } = ctx;
         let mut all = false;
         let mut long = false;
-        let mut paths = Vec::new();
-        for arg in args {
-            if arg.starts_with('-') && arg != "-" {
-                for flag in arg.chars().skip(1) {
-                    match flag {
-                        'a' => all = true,
-                        'l' => long = true,
-                        _ => return unsupported("ls", &format!("-{flag}"), &mut stderr).await,
-                    }
-                }
-            } else {
-                paths.push(arg);
+        let mut paths = match parse_short_flags("ls", args, &mut stderr, 1, |flag| match flag {
+            'a' => {
+                all = true;
+                true
             }
-        }
+            'l' => {
+                long = true;
+                true
+            }
+            _ => false,
+        })
+        .await
+        {
+            Ok(paths) => paths,
+            Err(result) => return result,
+        };
         if paths.is_empty() {
             paths.push(".".to_owned());
         }
 
+        let mut stdout = BufWriter::with_capacity(STREAM_CHUNK_BYTES, stdout);
         let multiple = paths.len() > 1;
         let mut exit = 0;
         for (index, path) in paths.iter().enumerate() {
@@ -511,7 +556,8 @@ fn ls(ctx: CommandContext) -> CommandFuture {
                         if index > 0 {
                             let _ = stdout.write_all(b"\n").await;
                         }
-                        let _ = stdout.write_all(format!("{path}:\n").as_bytes()).await;
+                        let _ = stdout.write_all(path.as_bytes()).await;
+                        let _ = stdout.write_all(b":\n").await;
                     }
                     match list_dir(&fs, path, all).await {
                         Ok(entries) => {
@@ -520,6 +566,7 @@ fn ls(ctx: CommandContext) -> CommandFuture {
                             }
                         }
                         Err(err) => {
+                            let _ = stdout.flush().await;
                             exit = 1;
                             write_vfs_error(&mut stderr, "ls", path, err).await;
                         }
@@ -530,11 +577,13 @@ fn ls(ctx: CommandContext) -> CommandFuture {
                     write_ls_entry(&mut stdout, &name, metadata, long).await;
                 }
                 Err(err) => {
+                    let _ = stdout.flush().await;
                     exit = 2;
                     write_vfs_error(&mut stderr, "ls", path, err).await;
                 }
             }
         }
+        let _ = stdout.flush().await;
         CommandResult::new(exit)
     })
 }
@@ -548,16 +597,18 @@ fn mkdir(ctx: CommandContext) -> CommandFuture {
             ..
         } = ctx;
         let mut parents = false;
-        let mut paths = Vec::new();
-        for arg in args {
-            match arg.as_str() {
-                "-p" => parents = true,
-                flag if flag.starts_with('-') => {
-                    return unsupported("mkdir", flag, &mut stderr).await;
-                }
-                _ => paths.push(arg),
+        let paths = match parse_short_flags("mkdir", args, &mut stderr, 1, |flag| match flag {
+            'p' => {
+                parents = true;
+                true
             }
-        }
+            _ => false,
+        })
+        .await
+        {
+            Ok(paths) => paths,
+            Err(result) => return result,
+        };
         if paths.is_empty() {
             let _ = stderr.write_all(b"mkdir: missing operand\n").await;
             return CommandResult::new(1);
@@ -586,15 +637,16 @@ fn touch(ctx: CommandContext) -> CommandFuture {
             mut stderr,
             ..
         } = ctx;
-        if let Some(flag) = unsupported_flag(&args) {
-            return unsupported("touch", flag, &mut stderr).await;
-        }
-        if args.is_empty() {
+        let paths = match parse_short_flags("touch", args, &mut stderr, 1, |_| false).await {
+            Ok(paths) => paths,
+            Err(result) => return result,
+        };
+        if paths.is_empty() {
             let _ = stderr.write_all(b"touch: missing file operand\n").await;
             return CommandResult::new(1);
         }
         let mut exit = 0;
-        for path in args {
+        for path in paths {
             if let Err(err) = fs.touch(&path).await {
                 exit = 1;
                 write_vfs_error(&mut stderr, "touch", &path, err).await;
@@ -612,8 +664,17 @@ fn cp(ctx: CommandContext) -> CommandFuture {
             mut stderr,
             ..
         } = ctx;
-        let (recursive, paths) = match parse_recursive_args("cp", args, &mut stderr).await {
-            Ok(parsed) => parsed,
+        let mut recursive = false;
+        let paths = match parse_short_flags("cp", args, &mut stderr, 1, |flag| match flag {
+            'r' | 'R' => {
+                recursive = true;
+                true
+            }
+            _ => false,
+        })
+        .await
+        {
+            Ok(paths) => paths,
             Err(result) => return result,
         };
         if paths.len() < 2 {
@@ -651,15 +712,16 @@ fn mv(ctx: CommandContext) -> CommandFuture {
             mut stderr,
             ..
         } = ctx;
-        if let Some(flag) = unsupported_flag(&args) {
-            return unsupported("mv", flag, &mut stderr).await;
-        }
-        if args.len() < 2 {
+        let paths = match parse_short_flags("mv", args, &mut stderr, 1, |_| false).await {
+            Ok(paths) => paths,
+            Err(result) => return result,
+        };
+        if paths.len() < 2 {
             let _ = stderr.write_all(b"mv: missing file operand\n").await;
             return CommandResult::new(1);
         }
-        let dest = args.last().cloned().unwrap_or_default();
-        let sources = &args[..args.len() - 1];
+        let dest = paths.last().cloned().unwrap_or_default();
+        let sources = &paths[..paths.len() - 1];
         if sources.len() > 1
             && !matches!(fs.stat(&dest).await, Ok(meta) if meta.file_type == FileType::Directory)
         {
@@ -690,20 +752,22 @@ fn rm(ctx: CommandContext) -> CommandFuture {
         } = ctx;
         let mut recursive = false;
         let mut force = false;
-        let mut paths = Vec::new();
-        for arg in args {
-            if arg.starts_with('-') && arg != "-" {
-                for flag in arg.chars().skip(1) {
-                    match flag {
-                        'r' | 'R' => recursive = true,
-                        'f' => force = true,
-                        _ => return unsupported("rm", &format!("-{flag}"), &mut stderr).await,
-                    }
-                }
-            } else {
-                paths.push(arg);
+        let paths = match parse_short_flags("rm", args, &mut stderr, 1, |flag| match flag {
+            'r' | 'R' => {
+                recursive = true;
+                true
             }
-        }
+            'f' => {
+                force = true;
+                true
+            }
+            _ => false,
+        })
+        .await
+        {
+            Ok(paths) => paths,
+            Err(result) => return result,
+        };
         if paths.is_empty() {
             if force {
                 return CommandResult::success();
@@ -736,36 +800,40 @@ fn grep(ctx: CommandContext) -> CommandFuture {
             args,
             fs,
             mut stdin,
-            mut stdout,
+            stdout,
             mut stderr,
             ..
         } = ctx;
         let mut flags = GrepFlags::default();
-        let mut positional = Vec::new();
-        for arg in args {
-            if arg.starts_with('-') && arg != "-" {
-                for flag in arg.chars().skip(1) {
-                    match flag {
-                        'i' => flags.ignore_case = true,
-                        'v' => flags.invert = true,
-                        'n' => flags.line_numbers = true,
-                        'c' => flags.count = true,
-                        'r' | 'R' => flags.recursive = true,
-                        _ => {
-                            return unsupported_with_code(
-                                "grep",
-                                &format!("-{flag}"),
-                                &mut stderr,
-                                2,
-                            )
-                            .await;
-                        }
-                    }
+        let mut positional =
+            match parse_short_flags("grep", args, &mut stderr, 2, |flag| match flag {
+                'i' => {
+                    flags.ignore_case = true;
+                    true
                 }
-            } else {
-                positional.push(arg);
-            }
-        }
+                'v' => {
+                    flags.invert = true;
+                    true
+                }
+                'n' => {
+                    flags.line_numbers = true;
+                    true
+                }
+                'c' => {
+                    flags.count = true;
+                    true
+                }
+                'r' | 'R' => {
+                    flags.recursive = true;
+                    true
+                }
+                _ => false,
+            })
+            .await
+            {
+                Ok(positional) => positional,
+                Err(result) => return result,
+            };
         if positional.is_empty() {
             let _ = stderr.write_all(b"grep: missing pattern\n").await;
             return CommandResult::new(2);
@@ -781,6 +849,7 @@ fn grep(ctx: CommandContext) -> CommandFuture {
                 return CommandResult::new(2);
             }
         };
+        let mut stdout = BufWriter::with_capacity(STREAM_CHUNK_BYTES, stdout);
         let show_path = flags.recursive || positional.len() > 1;
         let mut had_error = false;
         let mut matched_any = false;
@@ -788,6 +857,7 @@ fn grep(ctx: CommandContext) -> CommandFuture {
             match grep_reader(&mut stdout, &mut stdin, "", &regex, flags, false).await {
                 Ok(matched) => matched_any |= matched,
                 Err(err) => {
+                    let _ = stdout.flush().await;
                     if report_stream_error(&mut stderr, "grep", "-", err).await {
                         return CommandResult::new(2);
                     }
@@ -801,6 +871,7 @@ fn grep(ctx: CommandContext) -> CommandFuture {
                     Ok(path) => path,
                     Err(GrepInputError::Cancelled) => return CommandResult::new(124),
                     Err(GrepInputError::Failed(path, err)) => {
+                        let _ = stdout.flush().await;
                         had_error = true;
                         write_vfs_error(&mut stderr, "grep", &path, err).await;
                         continue;
@@ -828,6 +899,7 @@ fn grep(ctx: CommandContext) -> CommandFuture {
                 match result {
                     Ok(matched) => matched_any |= matched,
                     Err(Ok(err)) => {
+                        let _ = stdout.flush().await;
                         if report_stream_error(&mut stderr, "grep", &path, err).await {
                             had_error = true;
                             continue;
@@ -835,10 +907,18 @@ fn grep(ctx: CommandContext) -> CommandFuture {
                         return CommandResult::failure();
                     }
                     Err(Err(err)) => {
+                        let _ = stdout.flush().await;
                         had_error = true;
                         write_vfs_error(&mut stderr, "grep", &path, err).await;
                     }
                 }
+            }
+        }
+        if let Err(err) = stdout.flush().await {
+            if report_stream_error(&mut stderr, "grep", "-", err).await {
+                had_error = true;
+            } else {
+                return CommandResult::failure();
             }
         }
         CommandResult::new(if had_error {
@@ -866,36 +946,33 @@ fn sort(ctx: CommandContext) -> CommandFuture {
             fs,
             limits,
             mut stdin,
-            mut stdout,
+            stdout,
             mut stderr,
             ..
         } = ctx;
         let mut reverse = false;
         let mut numeric = false;
         let mut unique = false;
-        let mut files = Vec::new();
-        for arg in args {
-            if arg.starts_with('-') && arg != "-" {
-                for flag in arg.chars().skip(1) {
-                    match flag {
-                        'r' => reverse = true,
-                        'n' => numeric = true,
-                        'u' => unique = true,
-                        _ => {
-                            return unsupported_with_code(
-                                "sort",
-                                &format!("-{flag}"),
-                                &mut stderr,
-                                2,
-                            )
-                            .await;
-                        }
-                    }
-                }
-            } else {
-                files.push(arg);
+        let files = match parse_short_flags("sort", args, &mut stderr, 2, |flag| match flag {
+            'r' => {
+                reverse = true;
+                true
             }
-        }
+            'n' => {
+                numeric = true;
+                true
+            }
+            'u' => {
+                unique = true;
+                true
+            }
+            _ => false,
+        })
+        .await
+        {
+            Ok(files) => files,
+            Err(result) => return result,
+        };
         // Sorting is the one text builtin that must see the full input before
         // it can produce GNU-compatible ordering.
         let input = match read_inputs(
@@ -935,6 +1012,7 @@ fn sort(ctx: CommandContext) -> CommandFuture {
         if reverse {
             lines.reverse();
         }
+        let mut stdout = BufWriter::with_capacity(STREAM_CHUNK_BYTES, stdout);
         for (index, line) in lines.into_iter().enumerate() {
             if index.is_multiple_of(1024) && fs.checkpoint().await.is_err() {
                 return CommandResult::new(124);
@@ -944,6 +1022,9 @@ fn sort(ctx: CommandContext) -> CommandFuture {
             {
                 return CommandResult::failure();
             }
+        }
+        if stdout.flush().await.is_err() {
+            return CommandResult::failure();
         }
         CommandResult::success()
     })
@@ -955,29 +1036,38 @@ fn uniq(ctx: CommandContext) -> CommandFuture {
             args,
             fs,
             mut stdin,
-            mut stdout,
+            stdout,
             mut stderr,
             ..
         } = ctx;
         let mut count = false;
         let mut repeated = false;
         let mut unique_only = false;
-        let mut files = Vec::new();
-        for arg in args {
-            match arg.as_str() {
-                "-c" => count = true,
-                "-d" => repeated = true,
-                "-u" => unique_only = true,
-                flag if flag.starts_with('-') => {
-                    return unsupported("uniq", flag, &mut stderr).await;
-                }
-                _ => files.push(arg),
+        let files = match parse_short_flags("uniq", args, &mut stderr, 1, |flag| match flag {
+            'c' => {
+                count = true;
+                true
             }
-        }
+            'd' => {
+                repeated = true;
+                true
+            }
+            'u' => {
+                unique_only = true;
+                true
+            }
+            _ => false,
+        })
+        .await
+        {
+            Ok(files) => files,
+            Err(result) => return result,
+        };
         if files.len() > 1 {
             let _ = stderr.write_all(b"uniq: extra operand\n").await;
             return CommandResult::new(1);
         }
+        let mut stdout = BufWriter::with_capacity(STREAM_CHUNK_BYTES, stdout);
         let result = if files.is_empty() || files[0] == "-" {
             uniq_reader(&mut stdin, &mut stdout, count, repeated, unique_only)
                 .await
@@ -993,6 +1083,7 @@ fn uniq(ctx: CommandContext) -> CommandFuture {
             }
         };
         if let Err(err) = result {
+            let _ = stdout.flush().await;
             let path = files.first().map_or("-", String::as_str);
             match err {
                 Ok(err) => {
@@ -1001,6 +1092,13 @@ fn uniq(ctx: CommandContext) -> CommandFuture {
                     }
                 }
                 Err(err) => write_vfs_error(&mut stderr, "uniq", path, err).await,
+            }
+            return CommandResult::new(1);
+        }
+        if let Err(err) = stdout.flush().await {
+            let path = files.first().map_or("-", String::as_str);
+            if !report_stream_error(&mut stderr, "uniq", path, err).await {
+                return CommandResult::failure();
             }
             return CommandResult::new(1);
         }
@@ -1021,21 +1119,26 @@ fn wc(ctx: CommandContext) -> CommandFuture {
         let mut show_lines = false;
         let mut show_words = false;
         let mut show_bytes = false;
-        let mut files = Vec::new();
-        for arg in args {
-            if arg.starts_with('-') && arg != "-" {
-                for flag in arg.chars().skip(1) {
-                    match flag {
-                        'l' => show_lines = true,
-                        'w' => show_words = true,
-                        'c' => show_bytes = true,
-                        _ => return unsupported("wc", &format!("-{flag}"), &mut stderr).await,
-                    }
-                }
-            } else {
-                files.push(arg);
+        let files = match parse_short_flags("wc", args, &mut stderr, 1, |flag| match flag {
+            'l' => {
+                show_lines = true;
+                true
             }
-        }
+            'w' => {
+                show_words = true;
+                true
+            }
+            'c' => {
+                show_bytes = true;
+                true
+            }
+            _ => false,
+        })
+        .await
+        {
+            Ok(files) => files,
+            Err(result) => return result,
+        };
         if !show_lines && !show_words && !show_bytes {
             show_lines = true;
             show_words = true;
@@ -1130,10 +1233,15 @@ fn sed(ctx: CommandContext) -> CommandFuture {
             args,
             fs,
             mut stdin,
-            mut stdout,
+            stdout,
             mut stderr,
             ..
         } = ctx;
+        let args = if args.first().map(String::as_str) == Some("--") {
+            &args[1..]
+        } else {
+            &args[..]
+        };
         if args.is_empty() {
             let _ = stderr.write_all(b"sed: missing command\n").await;
             return CommandResult::new(1);
@@ -1165,9 +1273,11 @@ fn sed(ctx: CommandContext) -> CommandFuture {
                 .await;
             return CommandResult::new(1);
         }
+        let mut stdout = BufWriter::with_capacity(STREAM_CHUNK_BYTES, stdout);
         let files = args[1..].to_vec();
         if files.is_empty() {
             if let Err(err) = sed_reader(&mut stdin, &mut stdout, &regex, &sub).await {
+                let _ = stdout.flush().await;
                 if report_stream_error(&mut stderr, "sed", "-", err).await {
                     return CommandResult::new(2);
                 }
@@ -1188,6 +1298,7 @@ fn sed(ctx: CommandContext) -> CommandFuture {
                     }
                 };
                 if let Err(err) = result {
+                    let _ = stdout.flush().await;
                     match err {
                         Ok(err) => {
                             if !report_stream_error(&mut stderr, "sed", &file, err).await {
@@ -1199,6 +1310,12 @@ fn sed(ctx: CommandContext) -> CommandFuture {
                     return CommandResult::new(2);
                 }
             }
+        }
+        if let Err(err) = stdout.flush().await {
+            if report_stream_error(&mut stderr, "sed", "-", err).await {
+                return CommandResult::new(2);
+            }
+            return CommandResult::failure();
         }
         CommandResult::success()
     })
@@ -1213,12 +1330,16 @@ fn stat(ctx: CommandContext) -> CommandFuture {
             mut stderr,
             ..
         } = ctx;
-        if args.is_empty() {
+        let paths = match parse_short_flags("stat", args, &mut stderr, 1, |_| false).await {
+            Ok(paths) => paths,
+            Err(result) => return result,
+        };
+        if paths.is_empty() {
             let _ = stderr.write_all(b"stat: missing operand\n").await;
             return CommandResult::new(1);
         }
         let mut exit = 0;
-        for path in args {
+        for path in paths {
             match fs.stat(&path).await {
                 Ok(metadata) => {
                     let kind = if metadata.file_type == FileType::Directory {
@@ -1249,7 +1370,7 @@ async fn head_tail(ctx: CommandContext, head_mode: bool) -> CommandResult {
         fs,
         limits,
         mut stdin,
-        mut stdout,
+        stdout,
         mut stderr,
         ..
     } = ctx;
@@ -1257,13 +1378,25 @@ async fn head_tail(ctx: CommandContext, head_mode: bool) -> CommandResult {
     let mut n = TailCount::Last(10);
     let mut verbose = false;
     let mut files = Vec::new();
+    let mut end_of_options = false;
     let mut i = 0;
     while i < args.len() {
-        match args[i].as_str() {
-            "-v" => {
-                verbose = true;
+        let arg = args[i].as_str();
+        if !end_of_options {
+            if arg == "--" {
+                end_of_options = true;
+                i += 1;
+                continue;
             }
-            "-n" => {
+            if arg.starts_with("--") {
+                return unsupported(cmd, arg, &mut stderr).await;
+            }
+            if arg == "-v" {
+                verbose = true;
+                i += 1;
+                continue;
+            }
+            if arg == "-n" {
                 i += 1;
                 let Some(value) = args.get(i) else {
                     let _ = stderr
@@ -1284,75 +1417,121 @@ async fn head_tail(ctx: CommandContext, head_mode: bool) -> CommandResult {
                         return CommandResult::new(1);
                     }
                 }
+                i += 1;
+                continue;
             }
-            flag if flag.starts_with('-') => return unsupported(cmd, flag, &mut stderr).await,
-            path => files.push(path.to_owned()),
+            if arg.starts_with('-') && arg != "-" {
+                if let Some(value) = arg.strip_prefix("-n") {
+                    match parse_head_tail_count(value, head_mode) {
+                        Ok(value) => n = value,
+                        Err(_) => {
+                            let _ = stderr
+                                .write_all(
+                                    format!("{cmd}: invalid number of lines: '{value}'\n")
+                                        .as_bytes(),
+                                )
+                                .await;
+                            return CommandResult::new(1);
+                        }
+                    }
+                    i += 1;
+                    continue;
+                }
+                return unsupported(cmd, arg, &mut stderr).await;
+            }
         }
+        files.push(arg.to_owned());
         i += 1;
     }
+    let mut stdout = BufWriter::with_capacity(STREAM_CHUNK_BYTES, stdout);
     let show_headers = verbose || files.len() > 1;
     let settings = HeadTailSettings {
         count: n,
         head_mode,
         window_bytes: limits.tail_input_bytes,
     };
+    let mut exit = 0;
     if files.is_empty() {
         if let Err(err) = head_tail_reader(
             &mut stdin,
             &mut stdout,
             "standard input",
-            false,
+            show_headers,
             settings,
-            0,
+            false,
         )
         .await
         {
+            let _ = stdout.flush().await;
             if report_stream_error(&mut stderr, cmd, "-", err).await {
                 return CommandResult::new(1);
             }
             return CommandResult::failure();
         }
     } else {
-        for (index, file) in files.iter().enumerate() {
+        let mut printed_any = false;
+        for file in &files {
             let result = if file == "-" {
-                head_tail_reader(&mut stdin, &mut stdout, file, show_headers, settings, index).await
+                let res = head_tail_reader(
+                    &mut stdin,
+                    &mut stdout,
+                    "standard input",
+                    show_headers,
+                    settings,
+                    printed_any,
+                )
+                .await;
+                printed_any = true;
+                res
             } else {
                 match fs.stream_reader(file).await {
                     Ok(mut reader) => {
-                        head_tail_reader(
+                        let res = head_tail_reader(
                             &mut reader,
                             &mut stdout,
                             file,
                             show_headers,
                             settings,
-                            index,
+                            printed_any,
                         )
-                        .await
+                        .await;
+                        printed_any = true;
+                        res
                     }
                     Err(err) => {
+                        let _ = stdout.flush().await;
                         write_vfs_error(&mut stderr, cmd, file, err).await;
-                        return CommandResult::new(1);
+                        exit = 1;
+                        continue;
                     }
                 }
             };
             if let Err(err) = result {
+                let _ = stdout.flush().await;
                 if report_stream_error(&mut stderr, cmd, file, err).await {
-                    return CommandResult::new(1);
+                    exit = 1;
+                    continue;
                 }
                 return CommandResult::failure();
             }
         }
     }
-    CommandResult::success()
+    if let Err(err) = stdout.flush().await {
+        if report_stream_error(&mut stderr, cmd, "-", err).await {
+            return CommandResult::new(1);
+        }
+        return CommandResult::failure();
+    }
+    CommandResult::new(exit)
 }
 
-async fn head_tail_reader(
+async fn head_tail_reader<W: AsyncWrite + Unpin>(
     reader: &mut BoxAsyncRead,
-    stdout: &mut BoxAsyncWrite,
+    stdout: &mut W,
     label: &str,
     show_header: bool,
     settings: HeadTailSettings,
-    index: usize,
+    separate_header: bool,
 ) -> io::Result<()> {
     let HeadTailSettings {
         count,
@@ -1360,28 +1539,28 @@ async fn head_tail_reader(
         window_bytes,
     } = settings;
     if show_header {
-        if index > 0 {
+        if separate_header {
             stdout.write_all(b"\n").await?;
         }
-        stdout
-            .write_all(format!("==> {label} <==\n").as_bytes())
-            .await?;
+        stdout.write_all(b"==> ").await?;
+        stdout.write_all(label.as_bytes()).await?;
+        stdout.write_all(b" <==\n").await?;
     }
 
     let mut pending = LineBuffer::default();
     match count {
         TailCount::Last(limit) if head_mode => {
             for _ in 0..limit {
-                let Some(line) = read_line(reader, &mut pending).await? else {
+                let Some(line) = pending.next_line(reader).await? else {
                     break;
                 };
-                stdout.write_all(&line).await?;
+                stdout.write_all(line).await?;
             }
         }
         TailCount::Last(limit) => {
             let mut window = VecDeque::new();
             let mut retained_lines = 0usize;
-            while let Some(line) = read_line(reader, &mut pending).await? {
+            while let Some(line) = pending.next_line(reader).await? {
                 if limit > 0 {
                     if retained_lines == limit {
                         while let Some(byte) = window.pop_front() {
@@ -1397,7 +1576,7 @@ async fn head_tail_reader(
                             "retained input too large for tinysandbox tail",
                         ));
                     }
-                    window.extend(line);
+                    window.extend(line.iter().copied());
                     retained_lines += 1;
                 }
             }
@@ -1407,9 +1586,9 @@ async fn head_tail_reader(
         }
         TailCount::From(start) => {
             let mut line_no = 1_usize;
-            while let Some(line) = read_line(reader, &mut pending).await? {
+            while let Some(line) = pending.next_line(reader).await? {
                 if line_no >= start {
-                    stdout.write_all(&line).await?;
+                    stdout.write_all(line).await?;
                 }
                 line_no += 1;
             }
@@ -1434,10 +1613,44 @@ async fn unsupported_with_code(
     CommandResult::new(exit_code)
 }
 
-fn unsupported_flag(args: &[String]) -> Option<&str> {
-    args.iter()
-        .find(|arg| arg.starts_with('-') && arg.as_str() != "-")
-        .map(String::as_str)
+/// Parses short options (with `--` ending option parsing) and returns
+/// positional operands. Bare `"-"` is always treated as an operand.
+async fn parse_short_flags(
+    cmd: &str,
+    args: Vec<String>,
+    stderr: &mut BoxAsyncWrite,
+    error_exit: i32,
+    mut on_flag: impl FnMut(char) -> bool,
+) -> Result<Vec<String>, CommandResult> {
+    let mut positional = Vec::new();
+    let mut end_of_options = false;
+    for arg in args {
+        if !end_of_options {
+            if arg == "--" {
+                end_of_options = true;
+                continue;
+            }
+            if arg.starts_with("--") {
+                return Err(unsupported_with_code(cmd, &arg, stderr, error_exit).await);
+            }
+            if arg.starts_with('-') && arg != "-" {
+                for flag in arg.chars().skip(1) {
+                    if !on_flag(flag) {
+                        return Err(unsupported_with_code(
+                            cmd,
+                            &format!("-{flag}"),
+                            stderr,
+                            error_exit,
+                        )
+                        .await);
+                    }
+                }
+                continue;
+            }
+        }
+        positional.push(arg);
+    }
+    Ok(positional)
 }
 
 async fn write_vfs_error(stderr: &mut BoxAsyncWrite, cmd: &str, path: &str, err: VfsError) {
@@ -1568,52 +1781,6 @@ fn push_jq_input(
     Ok(())
 }
 
-fn validate_jq_json_nesting(data: &[u8]) -> Result<(), JqJsonDepthError> {
-    let mut depth = 0usize;
-    let mut in_string = false;
-    let mut escaped = false;
-    let mut in_comment = false;
-
-    for &byte in data {
-        if in_comment {
-            if byte == b'\n' {
-                in_comment = false;
-            }
-            continue;
-        }
-
-        if in_string {
-            if escaped {
-                escaped = false;
-                continue;
-            }
-            match byte {
-                b'\\' => escaped = true,
-                b'"' => in_string = false,
-                _ => {}
-            }
-            continue;
-        }
-
-        match byte {
-            b'"' => in_string = true,
-            b'#' => in_comment = true,
-            b'[' | b'{' => {
-                depth += 1;
-                if depth > MAX_JQ_JSON_NESTING {
-                    return Err(JqJsonDepthError {
-                        max: MAX_JQ_JSON_NESTING,
-                    });
-                }
-            }
-            b']' | b'}' => depth = depth.saturating_sub(1),
-            _ => {}
-        }
-    }
-
-    Ok(())
-}
-
 async fn read_jq_reader(
     reader: &mut BoxAsyncRead,
     limit: usize,
@@ -1659,18 +1826,28 @@ async fn write_jq_input_error(stderr: &mut BoxAsyncWrite, err: JqInputError) {
     }
 }
 
-async fn write_ls_entry(stdout: &mut BoxAsyncWrite, name: &str, metadata: Metadata, long: bool) {
+async fn write_ls_entry<W: AsyncWrite + Unpin>(
+    stdout: &mut W,
+    name: &str,
+    metadata: Metadata,
+    long: bool,
+) {
     if long {
         let mode = if metadata.file_type == FileType::Directory {
             "drwxr-xr-x"
         } else {
             "-rw-r--r--"
         };
-        let _ = stdout
-            .write_all(format!("{mode} 1 0 0 {:>6} Jan  1 00:00 {name}\n", metadata.len).as_bytes())
-            .await;
+        let mut prefix = [0_u8; 64];
+        let mut cursor = io::Cursor::new(&mut prefix[..]);
+        let _ = write!(cursor, "{mode} 1 0 0 {:>6} Jan  1 00:00 ", metadata.len);
+        let len = cursor.position() as usize;
+        let _ = stdout.write_all(&prefix[..len]).await;
+        let _ = stdout.write_all(name.as_bytes()).await;
+        let _ = stdout.write_all(b"\n").await;
     } else {
-        let _ = stdout.write_all(format!("{name}\n").as_bytes()).await;
+        let _ = stdout.write_all(name.as_bytes()).await;
+        let _ = stdout.write_all(b"\n").await;
     }
 }
 
@@ -1717,28 +1894,6 @@ async fn mkdir_p(fs: &Fs, path: &str) -> Result<(), VfsError> {
         ensure_directory(fs, &current).await?;
     }
     Ok(())
-}
-
-async fn parse_recursive_args(
-    cmd: &str,
-    args: Vec<String>,
-    stderr: &mut BoxAsyncWrite,
-) -> Result<(bool, Vec<String>), CommandResult> {
-    let mut recursive = false;
-    let mut paths = Vec::new();
-    for arg in args {
-        if arg.starts_with('-') && arg != "-" {
-            for flag in arg.chars().skip(1) {
-                match flag {
-                    'r' | 'R' => recursive = true,
-                    _ => return Err(unsupported(cmd, &format!("-{flag}"), stderr).await),
-                }
-            }
-        } else {
-            paths.push(arg);
-        }
-    }
-    Ok((recursive, paths))
 }
 
 async fn destination_for(fs: &Fs, source: &str, dest: &str) -> String {
@@ -1948,8 +2103,24 @@ impl GrepInputs {
     }
 }
 
-async fn grep_reader(
-    stdout: &mut BoxAsyncWrite,
+async fn write_usize<W: AsyncWrite + Unpin>(
+    stdout: &mut W,
+    value: usize,
+    suffix: &[u8],
+) -> io::Result<()> {
+    let mut buf = [0_u8; 32];
+    let mut cursor = io::Cursor::new(&mut buf[..]);
+    let _ = write!(cursor, "{value}");
+    let len = cursor.position() as usize;
+    stdout.write_all(&buf[..len]).await?;
+    if !suffix.is_empty() {
+        stdout.write_all(suffix).await?;
+    }
+    Ok(())
+}
+
+async fn grep_reader<W: AsyncWrite + Unpin>(
+    stdout: &mut W,
     reader: &mut BoxAsyncRead,
     path: &str,
     regex: &Regex,
@@ -1959,9 +2130,9 @@ async fn grep_reader(
     let mut pending = LineBuffer::default();
     let mut matched = 0_usize;
     let mut line_no = 0_usize;
-    while let Some(line) = read_line(reader, &mut pending).await? {
+    while let Some(line) = pending.next_line(reader).await? {
         line_no += 1;
-        let line = line_text_lossy(&line);
+        let line = line_text_lossy(line);
         let is_match = regex.is_match(&line) ^ flags.invert;
         if !is_match {
             continue;
@@ -1971,18 +2142,21 @@ async fn grep_reader(
             continue;
         }
         if show_path {
-            stdout.write_all(format!("{path}:").as_bytes()).await?;
+            stdout.write_all(path.as_bytes()).await?;
+            stdout.write_all(b":").await?;
         }
         if flags.line_numbers {
-            stdout.write_all(format!("{line_no}:").as_bytes()).await?;
+            write_usize(stdout, line_no, b":").await?;
         }
-        stdout.write_all(format!("{line}\n").as_bytes()).await?;
+        stdout.write_all(line.as_bytes()).await?;
+        stdout.write_all(b"\n").await?;
     }
     if flags.count {
         if show_path {
-            stdout.write_all(format!("{path}:").as_bytes()).await?;
+            stdout.write_all(path.as_bytes()).await?;
+            stdout.write_all(b":").await?;
         }
-        stdout.write_all(format!("{matched}\n").as_bytes()).await?;
+        write_usize(stdout, matched, b"\n").await?;
     }
     Ok(matched > 0)
 }
@@ -2067,57 +2241,73 @@ struct LineBuffer {
     eof: bool,
 }
 
-async fn read_line(
-    reader: &mut BoxAsyncRead,
-    pending: &mut LineBuffer,
-) -> io::Result<Option<Vec<u8>>> {
-    loop {
-        if let Some(pos) = pending.bytes[pending.scanned..]
-            .iter()
-            .position(|byte| *byte == b'\n')
-        {
-            let end = pending.scanned + pos + 1;
-            if end - pending.start > MAX_STREAM_LINE_BYTES {
+impl LineBuffer {
+    async fn next_line(&mut self, reader: &mut BoxAsyncRead) -> io::Result<Option<&[u8]>> {
+        loop {
+            if let Some(pos) = self.bytes[self.scanned..]
+                .iter()
+                .position(|&byte| byte == b'\n')
+            {
+                let end = self.scanned + pos + 1;
+                if end - self.start > MAX_STREAM_LINE_BYTES {
+                    return Err(line_too_long_error());
+                }
+                let start = self.start;
+                self.start = end;
+                self.scanned = end;
+                return Ok(Some(&self.bytes[start..end]));
+            }
+            self.scanned = self.bytes.len();
+            if self.bytes.len() - self.start > MAX_STREAM_LINE_BYTES {
                 return Err(line_too_long_error());
             }
-            let line = pending.bytes[pending.start..end].to_vec();
-            pending.start = end;
-            pending.scanned = end;
-            return Ok(Some(line));
-        }
-        pending.scanned = pending.bytes.len();
-        if pending.bytes.len() - pending.start > MAX_STREAM_LINE_BYTES {
-            return Err(line_too_long_error());
-        }
-        if pending.eof {
-            if pending.start == pending.bytes.len() {
-                return Ok(None);
+            if self.eof {
+                if self.start == self.bytes.len() {
+                    return Ok(None);
+                }
+                let start = self.start;
+                self.start = self.bytes.len();
+                return Ok(Some(&self.bytes[start..]));
             }
-            let line = pending.bytes[pending.start..].to_vec();
-            pending.start = pending.bytes.len();
-            return Ok(Some(line));
-        }
 
-        // Avoid shifting the unread suffix for every short line. A buffer is
-        // compacted only when another read is required; long lines are scanned
-        // incrementally instead of rescanning their entire prefix each time.
-        if pending.start > 0 {
-            pending.bytes.drain(..pending.start);
-            pending.scanned -= pending.start;
-            pending.start = 0;
+            // Avoid shifting the unread suffix for every short line. Compact
+            // in-place only when another read is required, preserving Vec
+            // capacity; long lines are scanned incrementally instead of
+            // rescanning their entire prefix each time.
+            if self.start > 0 {
+                let unread = self.bytes.len() - self.start;
+                if unread > 0 {
+                    self.bytes.copy_within(self.start.., 0);
+                }
+                self.bytes.truncate(unread);
+                self.scanned -= self.start;
+                self.start = 0;
+            }
+            let old_len = self.bytes.len();
+            let chunk =
+                STREAM_CHUNK_BYTES.min((MAX_STREAM_LINE_BYTES + 1).saturating_sub(old_len).max(1));
+            self.bytes.resize(old_len + chunk, 0);
+            tokio::task::yield_now().await;
+            match reader.read(&mut self.bytes[old_len..]).await {
+                Ok(0) => {
+                    self.bytes.truncate(old_len);
+                    self.eof = true;
+                }
+                Ok(n) => {
+                    self.bytes.truncate(old_len + n);
+                }
+                Err(err) => {
+                    self.bytes.truncate(old_len);
+                    return Err(err);
+                }
+            }
         }
-        let mut buf = [0_u8; 8192];
-        tokio::task::yield_now().await;
-        let n = reader.read(&mut buf).await?;
-        pending.eof = n == 0;
-        pending.bytes.extend_from_slice(&buf[..n]);
     }
 }
 
-fn line_text_lossy(line: &[u8]) -> String {
-    let text = String::from_utf8_lossy(line);
-    let body = text.strip_suffix('\n').unwrap_or(&text);
-    body.strip_suffix('\r').unwrap_or(body).to_owned()
+fn line_text_lossy(line: &[u8]) -> Cow<'_, str> {
+    let body = line.strip_suffix(b"\n").unwrap_or(line);
+    String::from_utf8_lossy(body)
 }
 
 async fn counts_reader(reader: &mut BoxAsyncRead) -> io::Result<Counts> {
@@ -2146,15 +2336,15 @@ async fn counts_reader(reader: &mut BoxAsyncRead) -> io::Result<Counts> {
     }
 }
 
-async fn sed_reader(
+async fn sed_reader<W: AsyncWrite + Unpin>(
     reader: &mut BoxAsyncRead,
-    stdout: &mut BoxAsyncWrite,
+    stdout: &mut W,
     regex: &Regex,
     sub: &SedSubstitution,
 ) -> io::Result<()> {
     let mut pending = LineBuffer::default();
-    while let Some(line) = read_line(reader, &mut pending).await? {
-        let text = String::from_utf8_lossy(&line);
+    while let Some(line) = pending.next_line(reader).await? {
+        let text = String::from_utf8_lossy(line);
         let (body, ending) = text
             .strip_suffix('\n')
             .map_or((text.as_ref(), ""), |body| (body, "\n"));
@@ -2172,32 +2362,36 @@ async fn sed_reader(
             }
         }
         write_sed_piece(stdout, &body.as_bytes()[copied..]).await?;
-        stdout.write_all(ending.as_bytes()).await?;
+        if !ending.is_empty() {
+            stdout.write_all(ending.as_bytes()).await?;
+        }
     }
     Ok(())
 }
 
-async fn uniq_reader(
+async fn uniq_reader<W: AsyncWrite + Unpin>(
     reader: &mut BoxAsyncRead,
-    stdout: &mut BoxAsyncWrite,
+    stdout: &mut W,
     count: bool,
     repeated: bool,
     unique_only: bool,
 ) -> io::Result<()> {
     let mut pending = LineBuffer::default();
     let mut current: Option<(String, usize)> = None;
-    while let Some(line) = read_line(reader, &mut pending).await? {
-        let line = line_text_lossy(&line);
-        if let Some((last, n)) = &mut current
-            && *last == line
-        {
-            *n += 1;
-            continue;
+    while let Some(line) = pending.next_line(reader).await? {
+        let line = line_text_lossy(line);
+        if let Some((last, n)) = &mut current {
+            if last.as_str() == line.as_ref() {
+                *n += 1;
+                continue;
+            }
+            write_uniq_line(stdout, last, *n, count, repeated, unique_only).await?;
+            last.clear();
+            last.push_str(&line);
+            *n = 1;
+        } else {
+            current = Some((line.into_owned(), 1));
         }
-        if let Some((line, n)) = current.take() {
-            write_uniq_line(stdout, &line, n, count, repeated, unique_only).await?;
-        }
-        current = Some((line, 1));
     }
     if let Some((line, n)) = current {
         write_uniq_line(stdout, &line, n, count, repeated, unique_only).await?;
@@ -2205,8 +2399,8 @@ async fn uniq_reader(
     Ok(())
 }
 
-async fn write_uniq_line(
-    stdout: &mut BoxAsyncWrite,
+async fn write_uniq_line<W: AsyncWrite + Unpin>(
+    stdout: &mut W,
     line: &str,
     n: usize,
     count: bool,
@@ -2220,12 +2414,14 @@ async fn write_uniq_line(
         return Ok(());
     }
     if count {
-        stdout
-            .write_all(format!("{n:>7} {line}\n").as_bytes())
-            .await
-    } else {
-        stdout.write_all(format!("{line}\n").as_bytes()).await
+        let mut prefix = [0_u8; 32];
+        let mut cursor = io::Cursor::new(&mut prefix[..]);
+        let _ = write!(cursor, "{n:>7} ");
+        let len = cursor.position() as usize;
+        stdout.write_all(&prefix[..len]).await?;
     }
+    stdout.write_all(line.as_bytes()).await?;
+    stdout.write_all(b"\n").await
 }
 
 async fn write_counts(
@@ -2271,7 +2467,8 @@ fn numeric_key(line: &str) -> f64 {
     let trimmed = line.trim_start();
     let mut end = 0;
     let mut chars = trimmed.char_indices().peekable();
-    if matches!(chars.peek(), Some((_, '+' | '-'))) {
+    // POSIX/GNU sort -n recognizes only '-' as a numeric sign.
+    if matches!(chars.peek(), Some((_, '-'))) {
         let (_, sign) = chars.next().expect("peeked sign");
         end = sign.len_utf8();
     }
@@ -2290,6 +2487,7 @@ fn numeric_key(line: &str) -> f64 {
         end += dot.len_utf8();
         while let Some((index, ch)) = chars.peek().copied() {
             if ch.is_ascii_digit() {
+                digits += 1;
                 end = index + ch.len_utf8();
                 chars.next();
             } else {
@@ -2300,7 +2498,8 @@ fn numeric_key(line: &str) -> f64 {
     if digits == 0 {
         0.0
     } else {
-        trimmed[..end].parse::<f64>().unwrap_or(0.0)
+        let value = trimmed[..end].parse::<f64>().unwrap_or(0.0);
+        if value == 0.0 { 0.0 } else { value }
     }
 }
 
@@ -2457,16 +2656,18 @@ fn split_sed_parts(input: &str, delimiter: char) -> Option<(String, String, Stri
 
 // Stream replacement segments rather than allocating match_count × replacement
 // bytes (or capture_length × ampersand_count) into one expanded line.
-async fn write_sed_piece(stdout: &mut BoxAsyncWrite, bytes: &[u8]) -> io::Result<()> {
-    for chunk in bytes.chunks(STREAM_CHUNK_BYTES) {
-        tokio::task::yield_now().await;
+async fn write_sed_piece<W: AsyncWrite + Unpin>(stdout: &mut W, bytes: &[u8]) -> io::Result<()> {
+    for (index, chunk) in bytes.chunks(STREAM_CHUNK_BYTES).enumerate() {
+        if index > 0 {
+            tokio::task::yield_now().await;
+        }
         stdout.write_all(chunk).await?;
     }
     Ok(())
 }
 
-async fn write_sed_replacement(
-    stdout: &mut BoxAsyncWrite,
+async fn write_sed_replacement<W: AsyncWrite + Unpin>(
+    stdout: &mut W,
     replacement: &str,
     captures: &Captures<'_>,
 ) -> io::Result<()> {
@@ -2617,14 +2818,19 @@ mod tests {
         use crate::sandbox::control::ExecutionControl;
         use crate::sandbox::pools::{PoolCapacity, Pools};
         use crate::sandbox::{Arc, Limits};
-        use crate::vfs::InMemoryVfs;
-        use std::collections::BTreeSet;
+        use crate::vfs::{InMemoryVfs, MountedVfs, Vfs};
+        use std::collections::{BTreeMap, BTreeSet};
         use std::time::Duration;
 
+        let mut mounts = BTreeMap::new();
+        mounts.insert(
+            "workspace".to_owned(),
+            Arc::new(InMemoryVfs::default()) as Arc<dyn Vfs>,
+        );
         Fs::scoped(
-            Arc::new(InMemoryVfs::default()),
+            Arc::new(MountedVfs::new(mounts).unwrap()),
             Arc::new(BTreeSet::new()),
-            "/".to_owned(),
+            "/workspace".to_owned(),
             ExecutionControl::new(Limits {
                 wall_time: Duration::ZERO,
                 ..Limits::default()

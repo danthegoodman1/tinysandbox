@@ -25,8 +25,10 @@
 
 use std::collections::BTreeMap;
 use std::future::Future;
-use std::sync::{Arc, OnceLock};
-use std::thread;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::task::Poll;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
@@ -54,9 +56,14 @@ const QUICKJS_CWASM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/quickjs.c
 const WASM_PAGE_BYTES: usize = 64 * 1024;
 const QUICKJS_INITIAL_MEMORY_PAGES: u32 = 19;
 const MAX_HOST_READ_BYTES: usize = 16 * 1024 * 1024;
-const QUICKJS_HOST_THREAD_STACK_BYTES: usize = 16 * 1024 * 1024;
 const OUTPUT_CHUNK_BYTES: usize = 16 * 1024;
-/// `tinysandbox_run` or `tinysandbox_wake` returned with the guest still alive.
+const OUTPUT_CHANNEL_CAPACITY: usize = 8;
+const COPY_CHUNK_BYTES: usize = 64 * 1024;
+/// Host answer to a call: response staged now, or settled later.
+const HOST_INLINE: i32 = 0;
+const HOST_DEFERRED: i32 = 1;
+/// `tinysandbox_run`, `tinysandbox_resolve`, or `tinysandbox_wake` returned with
+/// the guest still alive.
 const GUEST_SUSPENDED: i32 = i32::MIN;
 
 /// Registers the `js` command in a sandbox command registry.
@@ -105,7 +112,9 @@ fn js_command(ctx: CommandContext) -> CommandFuture {
         };
         let host_runtime = tokio::runtime::Handle::current();
 
-        let (output, mut chunks) = mpsc::channel::<OutputChunk>(1);
+        let (output, mut chunks) = mpsc::channel::<OutputChunk>(OUTPUT_CHANNEL_CAPACITY);
+        let output_error: Arc<Mutex<Option<std::io::Error>>> = Arc::new(Mutex::new(None));
+        let pools = Arc::clone(fs.pools());
         let config = JsRunConfig {
             invocation,
             env,
@@ -127,41 +136,54 @@ fn js_command(ctx: CommandContext) -> CommandFuture {
             },
             host_runtime,
             output,
+            output_error: Arc::clone(&output_error),
             started,
         };
 
         let (finished, result) = oneshot::channel();
-        if let Err(err) = thread::Builder::new()
-            .name("tinysandbox-js-runtime".to_owned())
-            .stack_size(QUICKJS_HOST_THREAD_STACK_BYTES)
-            .spawn(move || {
-                let _permit = permit;
-                let _ = finished.send(run_quickjs(config));
-            })
-        {
+        if let Err(err) = pools.spawn_js_worker(Box::new(move || {
+            let _permit = permit;
+            let _ = finished.send(run_quickjs(config));
+        })) {
             let _ = stderr
                 .write_all(format!("js: failed to start runtime thread: {err}\n").as_bytes())
                 .await;
             return CommandResult::failure();
         }
 
-        // Ack only after the downstream write completes. This preserves bytes
-        // and ordering, applies backpressure, and lets early pipe closure stop
-        // the producer. Dropping this future also drops the pending ack.
+        // Bounded channel provides backpressure and preserves ordering while
+        // avoiding a synchronous round-trip per console.log. Dropping `chunks`
+        // on write failure signals the producer to stop early.
+        let mut pipe_error = None;
         while let Some(chunk) = chunks.recv().await {
             let destination = if chunk.stdout {
                 &mut stdout
             } else {
                 &mut stderr
             };
-            let written = destination.write_all(&chunk.bytes).await;
-            let _ = chunk.ack.send(written);
+            if let Err(err) = destination.write_all(&chunk.bytes).await {
+                *output_error.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some(std::io::Error::new(err.kind(), err.to_string()));
+                pipe_error = Some(err);
+                drop(chunks);
+                break;
+            }
         }
         let result = result.await.unwrap_or_else(|_| JsRunResult {
             exit_code: 1,
             stderr: b"js: runtime thread panicked\n".to_vec(),
             peak_wasm_memory_bytes: 0,
         });
+        if let Some(err) = pipe_error
+            && result.exit_code == 0
+        {
+            if err.kind() == std::io::ErrorKind::BrokenPipe {
+                return CommandResult::new(141)
+                    .with_peak_wasm_memory(result.peak_wasm_memory_bytes);
+            }
+            let _ = stderr.write_all(format!("js: {err}\n").as_bytes()).await;
+            return CommandResult::new(1).with_peak_wasm_memory(result.peak_wasm_memory_bytes);
+        }
         let _ = stderr.write_all(&result.stderr).await;
         CommandResult::new(result.exit_code).with_peak_wasm_memory(result.peak_wasm_memory_bytes)
     })
@@ -178,6 +200,7 @@ struct JsRunConfig {
     limits: JsRuntimeLimits,
     host_runtime: tokio::runtime::Handle,
     output: mpsc::Sender<OutputChunk>,
+    output_error: Arc<Mutex<Option<std::io::Error>>>,
     started: Instant,
 }
 
@@ -195,7 +218,6 @@ struct JsRuntimeLimits {
 struct OutputChunk {
     stdout: bool,
     bytes: Vec<u8>,
-    ack: oneshot::Sender<std::io::Result<()>>,
 }
 
 struct Invocation {
@@ -268,12 +290,13 @@ struct JsRunResult {
 }
 
 fn run_quickjs(config: JsRunConfig) -> JsRunResult {
-    match run_quickjs_inner(config) {
+    let peak = Arc::new(AtomicUsize::new(0));
+    match run_quickjs_inner(config, Arc::clone(&peak)) {
         Ok(result) => result,
         Err(err) if is_epoch_timeout(&err) => JsRunResult {
             exit_code: 124,
             stderr: b"js: command timed out\n".to_vec(),
-            peak_wasm_memory_bytes: 0,
+            peak_wasm_memory_bytes: peak.load(Ordering::Relaxed),
         },
         Err(err)
             if err
@@ -283,18 +306,21 @@ fn run_quickjs(config: JsRunConfig) -> JsRunResult {
             JsRunResult {
                 exit_code: 141,
                 stderr: Vec::new(),
-                peak_wasm_memory_bytes: 0,
+                peak_wasm_memory_bytes: peak.load(Ordering::Relaxed),
             }
         }
         Err(err) => JsRunResult {
             exit_code: 1,
             stderr: format!("js: {err}\n").into_bytes(),
-            peak_wasm_memory_bytes: 0,
+            peak_wasm_memory_bytes: peak.load(Ordering::Relaxed),
         },
     }
 }
 
-fn run_quickjs_inner(config: JsRunConfig) -> wasmtime::Result<JsRunResult> {
+fn run_quickjs_inner(
+    config: JsRunConfig,
+    peak_memory_bytes: Arc<AtomicUsize>,
+) -> wasmtime::Result<JsRunResult> {
     let JsRunConfig {
         invocation,
         env,
@@ -306,6 +332,7 @@ fn run_quickjs_inner(config: JsRunConfig) -> wasmtime::Result<JsRunResult> {
         limits,
         host_runtime,
         output,
+        output_error,
         started,
     } = config;
     if fs.is_cancelled()
@@ -317,26 +344,25 @@ fn run_quickjs_inner(config: JsRunConfig) -> wasmtime::Result<JsRunResult> {
         return Err(Trap::Interrupt.into());
     }
     let compiled = compiled_runtime()?;
+    let _epoch_guard = crate::wasm::activate_epoch_ticker()?;
     if invocation.code.len() > limits.source_bytes {
         return Err(wasmtime::Error::msg(format!(
             "script source exceeded limit of {} bytes",
             limits.source_bytes
         )));
     }
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .build()
-        .map_err(wasmtime::Error::new)?;
     let mut store = Store::new(
         &compiled.engine,
         HostState::new(HostStateConfig {
             fs,
-            runtime,
             host_runtime,
             globals: js_globals,
             fetch: js_fetch,
             limits,
             output,
+            output_error,
             started,
+            peak_memory_bytes,
         }),
     );
     store.limiter(|state| &mut state.limiter);
@@ -357,9 +383,7 @@ fn run_quickjs_inner(config: JsRunConfig) -> wasmtime::Result<JsRunResult> {
         &mut store,
         MemoryType::new(QUICKJS_INITIAL_MEMORY_PAGES, Some(max_pages as u32)),
     )?;
-    let mut linker = Linker::new(&compiled.engine);
-    define_tinysandbox_imports(&mut linker)?;
-    define_wasi_imports(&mut linker)?;
+    let mut linker = compiled.linker.clone();
     linker.define(&mut store, "env", "memory", memory)?;
     let instance = linker.instantiate(&mut store, &compiled.module)?;
     let memory = instance
@@ -374,8 +398,8 @@ fn run_quickjs_inner(config: JsRunConfig) -> wasmtime::Result<JsRunResult> {
     }
 
     let alloc = instance.get_typed_func::<i32, i32>(&mut store, "tinysandbox_alloc")?;
-    let free = instance.get_typed_func::<i32, ()>(&mut store, "tinysandbox_free")?;
     let run = instance.get_typed_func::<(i32, i32, i32), i32>(&mut store, "tinysandbox_run")?;
+    let resolve = instance.get_typed_func::<i32, i32>(&mut store, "tinysandbox_resolve")?;
     let timer_delay = instance.get_typed_func::<(), i32>(&mut store, "tinysandbox_timer_delay")?;
     let wake = instance.get_typed_func::<(), i32>(&mut store, "tinysandbox_wake")?;
 
@@ -398,19 +422,22 @@ fn run_quickjs_inner(config: JsRunConfig) -> wasmtime::Result<JsRunResult> {
     let exit_code = match run_guest(
         &mut store,
         &run,
+        &resolve,
         &timer_delay,
         &wake,
         (ptr, len, heap_limit),
     ) {
         Ok(exit_code) => exit_code,
         Err(_) if store.data().limiter.limit_exceeded => {
+            store.data_mut().flush_output_best_effort();
             return Ok(JsRunResult {
                 exit_code: 1,
                 stderr: b"js: wasm memory limit exceeded\n".to_vec(),
-                peak_wasm_memory_bytes: store.data().limiter.peak_memory_bytes,
+                peak_wasm_memory_bytes: store.data().limiter.peak(),
             });
         }
         Err(err) => {
+            store.data_mut().flush_output_best_effort();
             if store.data().timed_out
                 || store.data().fs.is_cancelled()
                 || store.data().remaining_wall_time().is_zero()
@@ -420,19 +447,15 @@ fn run_quickjs_inner(config: JsRunConfig) -> wasmtime::Result<JsRunResult> {
             return Err(err);
         }
     };
-    if store.data().timed_out
-        || store.data().fs.is_cancelled()
-        || store.data().remaining_wall_time().is_zero()
-    {
+    // Drop any abandoned pending calls (for example after process.exit()) so
+    // their callback contexts cancel immediately before teardown completes.
+    store.data_mut().deferred.clear();
+    if store.data().timed_out || store.data().fs.is_cancelled() {
+        store.data_mut().flush_output_best_effort();
         return Err(Trap::Interrupt.into());
     }
-    free.call(&mut store, ptr)?;
+    store.data_mut().flush_output()?;
 
-    // Reaching here means the guest ran to its own end. The exit status is the
-    // script's to choose, and a descriptor it closed itself already committed
-    // regardless of it; keying durability on the status would split one run's
-    // writes between committed and discarded. Rollback belongs to the paths
-    // above and to Drop, which cover the runs the host cut short.
     // Reaching here means the guest ran to its own end. The exit status is the
     // script's to choose, and a descriptor it closed itself already committed
     // regardless of it; keying durability on the status would split one run's
@@ -443,45 +466,168 @@ fn run_quickjs_inner(config: JsRunConfig) -> wasmtime::Result<JsRunResult> {
     Ok(JsRunResult {
         exit_code,
         stderr: Vec::new(),
-        peak_wasm_memory_bytes: state.limiter.peak_memory_bytes,
+        peak_wasm_memory_bytes: state.limiter.peak(),
     })
 }
 
-/// Runs the guest to its own end. This host answers every host call inline, so
-/// the guest parks only to wait for its next timer: the host sleeps until that
-/// timer is due, then wakes the guest.
+/// Runs the guest to completion, concurrently driving deferred host calls
+/// (`global`, `fetch`, `fs.promises`) alongside guest timers and cancellation.
 fn run_guest(
     store: &mut Store<HostState>,
     run: &TypedFunc<(i32, i32, i32), i32>,
+    resolve: &TypedFunc<i32, i32>,
     timer_delay: &TypedFunc<(), i32>,
     wake: &TypedFunc<(), i32>,
     input: (i32, i32, i32),
 ) -> wasmtime::Result<i32> {
     let mut exit_code = run.call(&mut *store, input)?;
     while exit_code == GUEST_SUSPENDED {
+        // Flush any buffered stdout/stderr before waiting on async work or timers.
+        store.data_mut().flush_output()?;
         let delay = timer_delay.call(&mut *store, ())?;
-        let delay = u64::try_from(delay)
-            .map_err(|_| wasmtime::Error::msg("guest suspended with no timer pending"))?;
-        sleep_until_timer(store.data(), Duration::from_millis(delay))?;
-        exit_code = wake.call(&mut *store, ())?;
+        if store.data().deferred.is_empty() && delay < 0 {
+            return Err(wasmtime::Error::msg(
+                "guest suspended with nothing to wait on",
+            ));
+        }
+        match wait_for_guest_event(store.data_mut(), delay)? {
+            WaitEvent::TimerDue => {
+                if store.data().fs.is_cancelled() || store.data().remaining_wall_time().is_zero() {
+                    return Err(Trap::Interrupt.into());
+                }
+                exit_code = wake.call(&mut *store, ())?;
+            }
+            WaitEvent::Settled { call_id, outcome } => {
+                let response = apply_deferred_outcome(store.data_mut(), outcome)?;
+                if store.data().fs.is_cancelled() || store.data().remaining_wall_time().is_zero() {
+                    return Err(Trap::Interrupt.into());
+                }
+                stage_response(store.data_mut(), &response);
+                exit_code = resolve.call(&mut *store, call_id)?;
+            }
+        }
     }
     Ok(exit_code)
 }
 
-/// Sleeps until the guest's next timer is due. Cancellation or the end of the
-/// wall-clock budget cuts the sleep short with an interrupt.
-fn sleep_until_timer(state: &HostState, delay: Duration) -> wasmtime::Result<()> {
+enum WaitEvent {
+    TimerDue,
+    Settled {
+        call_id: i32,
+        outcome: DeferredOutcome,
+    },
+}
+
+/// Waits for the earliest of: a deferred host call completing, the guest's next
+/// timer coming due, cancellation, or the wall-clock deadline.
+fn wait_for_guest_event(state: &mut HostState, delay: i32) -> wasmtime::Result<WaitEvent> {
     let remaining = state.remaining_wall_time();
-    let context = state.fs.host_context();
-    let cancelled = state.host_runtime.block_on(async {
-        tokio::time::timeout(delay.min(remaining), context.cancelled())
-            .await
-            .is_ok()
-    });
-    if cancelled || delay >= remaining || state.fs.is_cancelled() {
+    if remaining.is_zero() || state.fs.is_cancelled() {
         return Err(Trap::Interrupt.into());
     }
-    Ok(())
+    if delay == 0 && state.deferred.is_empty() {
+        return Ok(WaitEvent::TimerDue);
+    }
+    let context = state.fs.host_context();
+    let timer_delay = u64::try_from(delay).ok().map(Duration::from_millis);
+    let host_runtime = state.host_runtime.clone();
+    let deferred = &mut state.deferred;
+    host_runtime.block_on(async {
+        if context.is_cancelled() {
+            return Err(Trap::Interrupt.into());
+        }
+        let mut cancelled = std::pin::pin!(context.cancelled());
+        let mut wall_sleep = std::pin::pin!(tokio::time::sleep(remaining));
+        let mut timer_sleep = timer_delay
+            .filter(|d| !d.is_zero())
+            .map(|d| Box::pin(tokio::time::sleep(d)));
+        let immediate_timer = timer_delay.is_some_and(|d| d.is_zero());
+
+        std::future::poll_fn(|cx| {
+            if context.is_cancelled() {
+                return Poll::Ready(Err(Trap::Interrupt.into()));
+            }
+            for index in 0..deferred.len() {
+                if let Poll::Ready(outcome) = deferred[index].future.as_mut().poll(cx) {
+                    let pending = deferred.swap_remove(index);
+                    return Poll::Ready(Ok(WaitEvent::Settled {
+                        call_id: pending.call_id,
+                        outcome,
+                    }));
+                }
+            }
+            if cancelled.as_mut().poll(cx).is_ready() || wall_sleep.as_mut().poll(cx).is_ready() {
+                return Poll::Ready(Err(Trap::Interrupt.into()));
+            }
+            if immediate_timer {
+                return Poll::Ready(Ok(WaitEvent::TimerDue));
+            }
+            if let Some(timer) = timer_sleep.as_mut()
+                && timer.as_mut().poll(cx).is_ready()
+            {
+                return Poll::Ready(Ok(WaitEvent::TimerDue));
+            }
+            Poll::Pending
+        })
+        .await
+    })
+}
+
+fn apply_deferred_outcome(
+    state: &mut HostState,
+    outcome: DeferredOutcome,
+) -> wasmtime::Result<HostResponse> {
+    match outcome {
+        DeferredOutcome::Response(response) => Ok(response),
+        DeferredOutcome::Opened { path, result } => {
+            state.opening_fds = state.opening_fds.saturating_sub(1);
+            match result {
+                Ok(handle) => {
+                    if state.fs.is_cancelled() || state.remaining_wall_time().is_zero() {
+                        let _ = state.block_on(state.fs.abort(handle));
+                        return Err(Trap::Interrupt.into());
+                    }
+                    let fd = state.next_fd;
+                    state.next_fd += 1;
+                    state.fds.insert(
+                        fd,
+                        OpenFile {
+                            handle,
+                            position: 0,
+                        },
+                    );
+                    Ok(HostResponse::value(json!(fd)))
+                }
+                Err(err) => Ok(HostResponse::error(node_error(err, "open", Some(path)))),
+            }
+        }
+        DeferredOutcome::Read { advance_fd, result } => match result {
+            Ok((mut data, n)) => {
+                data.truncate(n);
+                if let Some((fd, base_pos)) = advance_fd
+                    && let Some(entry) = state.fds.get_mut(&fd)
+                {
+                    entry.position = base_pos.saturating_add(n as u64);
+                }
+                Ok(HostResponse::value(json!({
+                    "bytesRead": n,
+                    "data": base64_encode(&data),
+                })))
+            }
+            Err(err) => Ok(HostResponse::error(node_error(err, "read", None))),
+        },
+        DeferredOutcome::Write { advance_fd, result } => match result {
+            Ok(n) => {
+                if let Some((fd, base_pos)) = advance_fd
+                    && let Some(entry) = state.fds.get_mut(&fd)
+                {
+                    entry.position = base_pos.saturating_add(n as u64);
+                }
+                Ok(HostResponse::value(json!(n)))
+            }
+            Err(err) => Ok(HostResponse::error(node_error(err, "write", None))),
+        },
+    }
 }
 
 fn is_epoch_timeout(err: &wasmtime::Error) -> bool {
@@ -497,6 +643,7 @@ fn epoch_ticks(wall_time: Duration) -> u64 {
 struct CompiledRuntime {
     engine: Engine,
     module: Module,
+    linker: Linker<HostState>,
 }
 
 static RUNTIME: OnceLock<wasmtime::Result<CompiledRuntime>> = OnceLock::new();
@@ -506,7 +653,14 @@ fn compiled_runtime() -> wasmtime::Result<&'static CompiledRuntime> {
         .get_or_init(|| {
             let engine = crate::wasm::engine()?.clone();
             let module = load_module(&engine)?;
-            Ok(CompiledRuntime { engine, module })
+            let mut linker = Linker::new(&engine);
+            define_tinysandbox_imports(&mut linker)?;
+            define_wasi_imports(&mut linker)?;
+            Ok(CompiledRuntime {
+                engine,
+                module,
+                linker,
+            })
         })
         .as_ref()
         .map_err(|err| wasmtime::Error::msg(err.to_string()))
@@ -523,22 +677,48 @@ fn load_module(engine: &Engine) -> wasmtime::Result<Module> {
     Module::new(engine, QUICKJS_WASM)
 }
 
+type DeferredFuture = Pin<Box<dyn Future<Output = DeferredOutcome> + Send>>;
+
+struct PendingDeferred {
+    call_id: i32,
+    future: DeferredFuture,
+}
+
+enum DeferredOutcome {
+    Response(HostResponse),
+    Opened {
+        path: String,
+        result: Result<FileHandle, VfsError>,
+    },
+    Read {
+        advance_fd: Option<(i32, u64)>,
+        result: Result<(Vec<u8>, usize), VfsError>,
+    },
+    Write {
+        advance_fd: Option<(i32, u64)>,
+        result: Result<usize, VfsError>,
+    },
+}
+
 struct HostState {
     fs: Fs,
-    runtime: tokio::runtime::Runtime,
     host_runtime: tokio::runtime::Handle,
     globals: Arc<BTreeMap<String, Arc<dyn JsGlobal>>>,
     fetch: Option<Arc<dyn Fetch>>,
     output: mpsc::Sender<OutputChunk>,
+    output_error: Arc<Mutex<Option<std::io::Error>>>,
+    out_buf: Vec<u8>,
+    out_buf_stdout: bool,
     response: Vec<u8>,
+    deferred: Vec<PendingDeferred>,
     fds: BTreeMap<i32, OpenFile>,
+    opening_fds: usize,
     next_fd: i32,
     limiter: WasmLimiter,
     fetch_response_bytes: usize,
     host_response_bytes: usize,
     host_input_bytes: usize,
     max_open_files: usize,
-    rng: u64,
     started: Instant,
     wall_time: Duration,
     timed_out: bool,
@@ -546,43 +726,49 @@ struct HostState {
 
 struct HostStateConfig {
     fs: Fs,
-    runtime: tokio::runtime::Runtime,
     host_runtime: tokio::runtime::Handle,
     globals: Arc<BTreeMap<String, Arc<dyn JsGlobal>>>,
     fetch: Option<Arc<dyn Fetch>>,
     limits: JsRuntimeLimits,
     output: mpsc::Sender<OutputChunk>,
+    output_error: Arc<Mutex<Option<std::io::Error>>>,
     started: Instant,
+    peak_memory_bytes: Arc<AtomicUsize>,
 }
 
 impl HostState {
     fn new(config: HostStateConfig) -> Self {
         let HostStateConfig {
             fs,
-            runtime,
             host_runtime,
             globals,
             fetch,
             limits,
             output,
+            output_error,
             started,
+            peak_memory_bytes,
         } = config;
+        let limiter = WasmLimiter::new(limits.wasm_memory_bytes, peak_memory_bytes, fs.clone());
         Self {
             fs,
-            runtime,
             host_runtime,
             globals,
             fetch,
             output,
+            output_error,
+            out_buf: Vec::new(),
+            out_buf_stdout: true,
             response: Vec::new(),
+            deferred: Vec::new(),
             fds: BTreeMap::new(),
+            opening_fds: 0,
             next_fd: 3,
-            limiter: WasmLimiter::new(limits.wasm_memory_bytes),
+            limiter,
             fetch_response_bytes: limits.fetch_response_bytes,
             host_response_bytes: limits.host_response_bytes,
             host_input_bytes: limits.host_input_bytes,
             max_open_files: limits.max_open_files,
-            rng: 0x7468_696e_626f_7821,
             started,
             wall_time: limits.wall_time,
             timed_out: false,
@@ -590,7 +776,7 @@ impl HostState {
     }
 
     fn block_on<F: Future>(&self, future: F) -> F::Output {
-        self.runtime.block_on(future)
+        self.host_runtime.block_on(future)
     }
 
     fn remaining_wall_time(&self) -> Duration {
@@ -603,6 +789,72 @@ impl HostState {
         // Reserve room for JSON framing and base64 expansion before reading.
         self.host_input_bytes
             .min(self.host_response_bytes.saturating_sub(128) / 4 * 3)
+    }
+
+    fn take_output_error(&self) -> std::io::Error {
+        self.output_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .unwrap_or_else(|| std::io::Error::from(std::io::ErrorKind::BrokenPipe))
+    }
+
+    fn send_output_chunk(&self, stdout: bool, bytes: Vec<u8>) -> wasmtime::Result<()> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        if self.fs.is_cancelled() || self.remaining_wall_time().is_zero() {
+            return Err(Trap::Interrupt.into());
+        }
+        match self.output.try_send(OutputChunk { stdout, bytes }) {
+            Ok(()) => Ok(()),
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                Err(wasmtime::Error::new(self.take_output_error()))
+            }
+            Err(mpsc::error::TrySendError::Full(chunk)) => {
+                let context = self.fs.host_context();
+                let remaining = self.remaining_wall_time();
+                self.host_runtime.block_on(async {
+                    let mut cancelled = std::pin::pin!(context.cancelled());
+                    let mut send =
+                        std::pin::pin!(tokio::time::timeout(remaining, self.output.send(chunk)));
+                    std::future::poll_fn(|cx| {
+                        if cancelled.as_mut().poll(cx).is_ready() {
+                            return std::task::Poll::Ready(Err(Trap::Interrupt.into()));
+                        }
+                        match send.as_mut().poll(cx) {
+                            std::task::Poll::Ready(Ok(Ok(()))) => std::task::Poll::Ready(Ok(())),
+                            std::task::Poll::Ready(Ok(Err(_))) => std::task::Poll::Ready(Err(
+                                wasmtime::Error::new(self.take_output_error()),
+                            )),
+                            std::task::Poll::Ready(Err(_)) => {
+                                std::task::Poll::Ready(Err(Trap::Interrupt.into()))
+                            }
+                            std::task::Poll::Pending => std::task::Poll::Pending,
+                        }
+                    })
+                    .await
+                })
+            }
+        }
+    }
+
+    fn flush_output(&mut self) -> wasmtime::Result<()> {
+        if self.out_buf.is_empty() {
+            return Ok(());
+        }
+        let stdout = self.out_buf_stdout;
+        let bytes = std::mem::take(&mut self.out_buf);
+        self.send_output_chunk(stdout, bytes)
+    }
+
+    fn flush_output_best_effort(&mut self) {
+        if self.out_buf.is_empty() {
+            return;
+        }
+        let stdout = self.out_buf_stdout;
+        let bytes = std::mem::take(&mut self.out_buf);
+        let _ = self.output.try_send(OutputChunk { stdout, bytes });
     }
 
     fn finish_files(&mut self, commit: bool) -> wasmtime::Result<()> {
@@ -623,21 +875,23 @@ impl HostState {
 
 impl Drop for HostState {
     fn drop(&mut self) {
-        // Covers traps, initialization errors, timeout, and unwinding. Staged
-        // outputs from an unsuccessful execution must not be committed here.
+        // Cancel all deferred callback contexts first, then abort any staged
+        // files from an unsuccessful execution.
+        self.deferred.clear();
         let _ = self.finish_files(false);
     }
 }
 
 struct HostCallTimeout;
 
-fn block_on_host_timeout<F, T>(
-    state: &HostState,
-    call: impl FnOnce(HostContext) -> F,
-) -> Result<T, HostCallTimeout>
-where
-    F: Future<Output = T>,
-{
+struct CancelOnDrop(HostContext);
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
+fn child_host_context(state: &HostState) -> HostContext {
     // Preserve time for the guest to catch/render host errors before the outer
     // command expires. This shorter deadline is visible to the callback too.
     let headroom = (EPOCH_TICK * 10).min(state.wall_time / 4);
@@ -645,41 +899,36 @@ where
     let deadline = Instant::now()
         .checked_add(remaining)
         .unwrap_or_else(Instant::now);
-    let context = state.fs.host_context().child(deadline);
-    struct CancelOnDrop(HostContext);
-    impl Drop for CancelOnDrop {
-        fn drop(&mut self) {
-            self.0.cancel();
-        }
+    state.fs.host_context().child(deadline)
+}
+
+async fn race_context_timeout<F, T>(context: &HostContext, future: F) -> Result<T, HostCallTimeout>
+where
+    F: Future<Output = T>,
+{
+    if context.is_cancelled() {
+        return Err(HostCallTimeout);
     }
-    let _guard = CancelOnDrop(context.clone());
-    state.host_runtime.block_on(async {
+    let mut future = std::pin::pin!(future);
+    let mut cancelled = std::pin::pin!(context.cancelled());
+    std::future::poll_fn(|cx| {
         if context.is_cancelled() {
-            return Err(HostCallTimeout);
+            return Poll::Ready(Err(HostCallTimeout));
         }
-        let future = call(context.clone());
-        let mut future = std::pin::pin!(future);
-        let mut cancelled = std::pin::pin!(context.cancelled());
-        std::future::poll_fn(|cx| {
-            use std::task::Poll;
-            if context.is_cancelled() {
-                return Poll::Ready(Err(HostCallTimeout));
-            }
-            if let Poll::Ready(value) = future.as_mut().poll(cx) {
-                return Poll::Ready(if context.is_cancelled() {
-                    Err(HostCallTimeout)
-                } else {
-                    Ok(value)
-                });
-            }
-            if cancelled.as_mut().poll(cx).is_ready() {
-                Poll::Ready(Err(HostCallTimeout))
+        if let Poll::Ready(value) = future.as_mut().poll(cx) {
+            return Poll::Ready(if context.is_cancelled() {
+                Err(HostCallTimeout)
             } else {
-                Poll::Pending
-            }
-        })
-        .await
+                Ok(value)
+            });
+        }
+        if cancelled.as_mut().poll(cx).is_ready() {
+            Poll::Ready(Err(HostCallTimeout))
+        } else {
+            Poll::Pending
+        }
     })
+    .await
 }
 
 #[derive(Clone)]
@@ -690,7 +939,8 @@ struct OpenFile {
 
 struct WasmLimiter {
     max_memory_bytes: usize,
-    peak_memory_bytes: usize,
+    peak_memory_bytes: Arc<AtomicUsize>,
+    fs: Fs,
     limit_exceeded: bool,
 }
 
@@ -709,30 +959,38 @@ fn capture_output(
     if end > memory.data_size(&*caller) {
         return Err(wasmtime::Error::msg("output range exceeds guest memory"));
     }
-    for offset in (ptr..end).step_by(OUTPUT_CHUNK_BYTES) {
-        if caller.data().fs.is_cancelled() || caller.data().remaining_wall_time().is_zero() {
-            return Err(Trap::Interrupt.into());
+    if len == 0 {
+        return Ok(0);
+    }
+    if !caller.data().out_buf.is_empty() && caller.data().out_buf_stdout != stdout {
+        caller.data_mut().flush_output()?;
+    }
+    let data = &memory.data(&*caller)[ptr..end];
+    if caller.data().out_buf.is_empty() && data.len() >= OUTPUT_CHUNK_BYTES {
+        let owned = data.to_vec();
+        for chunk in owned.chunks(OUTPUT_CHUNK_BYTES) {
+            caller.data().send_output_chunk(stdout, chunk.to_vec())?;
         }
-        let bytes = memory.data(&*caller)[offset..end.min(offset + OUTPUT_CHUNK_BYTES)].to_vec();
-        let (ack, written) = oneshot::channel();
-        let state = caller.data();
-        let result = state.host_runtime.block_on(async {
-            tokio::time::timeout(state.remaining_wall_time(), async {
-                state
-                    .output
-                    .send(OutputChunk { stdout, bytes, ack })
-                    .await
-                    .map_err(|_| std::io::Error::from(std::io::ErrorKind::BrokenPipe))?;
-                written
-                    .await
-                    .map_err(|_| std::io::Error::from(std::io::ErrorKind::BrokenPipe))?
-            })
-            .await
-        });
-        match result {
-            Ok(Ok(())) => {}
-            Ok(Err(err)) => return Err(wasmtime::Error::new(err)),
-            Err(_) => return Err(Trap::Interrupt.into()),
+    } else {
+        let owned = data.to_vec();
+        let state = caller.data_mut();
+        state.out_buf_stdout = stdout;
+        if state.out_buf.len() + owned.len() >= OUTPUT_CHUNK_BYTES {
+            let mut combined = std::mem::take(&mut state.out_buf);
+            combined.extend_from_slice(&owned);
+            let mut offset = 0;
+            while combined.len() - offset >= OUTPUT_CHUNK_BYTES {
+                state.send_output_chunk(
+                    stdout,
+                    combined[offset..offset + OUTPUT_CHUNK_BYTES].to_vec(),
+                )?;
+                offset += OUTPUT_CHUNK_BYTES;
+            }
+            if offset < combined.len() {
+                state.out_buf.extend_from_slice(&combined[offset..]);
+            }
+        } else {
+            state.out_buf.extend_from_slice(&owned);
         }
     }
     Ok(i32::try_from(len).unwrap_or(i32::MAX))
@@ -772,16 +1030,22 @@ fn bounded_json(value: &impl Serialize, cap: usize) -> serde_json::Result<Vec<u8
 }
 
 impl WasmLimiter {
-    fn new(max_memory_bytes: usize) -> Self {
+    fn new(max_memory_bytes: usize, peak_memory_bytes: Arc<AtomicUsize>, fs: Fs) -> Self {
         Self {
             max_memory_bytes,
-            peak_memory_bytes: 0,
+            peak_memory_bytes,
+            fs,
             limit_exceeded: false,
         }
     }
 
     fn record_peak(&mut self, bytes: usize) {
-        self.peak_memory_bytes = self.peak_memory_bytes.max(bytes);
+        self.peak_memory_bytes.fetch_max(bytes, Ordering::Relaxed);
+        self.fs.record_peak_wasm_memory(bytes);
+    }
+
+    fn peak(&self) -> usize {
+        self.peak_memory_bytes.load(Ordering::Relaxed)
     }
 }
 
@@ -817,6 +1081,21 @@ impl ResourceLimiter for WasmLimiter {
     }
 }
 
+fn stage_response(state: &mut HostState, response: &HostResponse) {
+    let cap = state.host_response_bytes;
+    let bytes = bounded_json(response, cap).unwrap_or_else(|_| {
+        bounded_json(
+            &HostResponse::error(HostCallError {
+                code: "E2BIG",
+                message: format!("host response exceeded limit of {cap} bytes"),
+            }),
+            cap,
+        )
+        .unwrap_or_default()
+    });
+    state.response = bytes;
+}
+
 fn define_tinysandbox_imports(linker: &mut Linker<HostState>) -> wasmtime::Result<()> {
     linker.func_wrap(
         "tinysandbox",
@@ -838,35 +1117,38 @@ fn define_tinysandbox_imports(linker: &mut Linker<HostState>) -> wasmtime::Resul
          op_len: i32,
          json_ptr: i32,
          json_len: i32,
-         // Slot the guest reserved for a deferred answer, or negative when it
-         // needs the answer inline. This host owns a dedicated thread and
-         // blocks on host futures, so it always answers inline and never
-         // resolves a slot.
-         _call_id: i32|
+         call_id: i32|
          -> wasmtime::Result<i32> {
             if caller.data().fs.is_cancelled() || caller.data().remaining_wall_time().is_zero() {
                 return Err(Trap::Interrupt.into());
             }
+            caller.data_mut().flush_output()?;
             let memory = memory(&mut caller)?;
             let op = read_utf8(&caller, &memory, op_ptr, op_len)?;
             let input = read_utf8(&caller, &memory, json_ptr, json_len)?;
-            let response = match serde_json::from_str(&input) {
-                Ok(args) => handle_host_call(caller.data_mut(), &op, args),
-                Err(err) => HostResponse::error(HostCallError::invalid_json(err)),
+            let args: Value = match serde_json::from_str(&input) {
+                Ok(args) => args,
+                Err(err) => {
+                    stage_response(
+                        caller.data_mut(),
+                        &HostResponse::error(HostCallError::invalid_json(err)),
+                    );
+                    return Ok(HOST_INLINE);
+                }
             };
-            let cap = caller.data().host_response_bytes;
-            let bytes = bounded_json(&response, cap).unwrap_or_else(|_| {
-                bounded_json(
-                    &HostResponse::error(HostCallError {
-                        code: "E2BIG",
-                        message: format!("host response exceeded limit of {cap} bytes"),
-                    }),
-                    cap,
-                )
-                .unwrap_or_default()
-            });
-            caller.data_mut().response = bytes;
-            Ok(0)
+            match dispatch_host_call(caller.data_mut(), &op, args, call_id) {
+                HostCallDispatch::Inline(response) => {
+                    stage_response(caller.data_mut(), &response);
+                    Ok(HOST_INLINE)
+                }
+                HostCallDispatch::Deferred(future) => {
+                    caller
+                        .data_mut()
+                        .deferred
+                        .push(PendingDeferred { call_id, future });
+                    Ok(HOST_DEFERRED)
+                }
+            }
         },
     )?;
     linker.func_wrap(
@@ -885,9 +1167,7 @@ fn define_tinysandbox_imports(linker: &mut Linker<HostState>) -> wasmtime::Resul
             let ptr = ptr_usize(ptr)?;
             let data = std::mem::take(&mut caller.data_mut().response);
             let n = data.len().min(len);
-            let result = memory.write(&mut caller, ptr, &data[..n]);
-            caller.data_mut().response = data;
-            result?;
+            memory.write(&mut caller, ptr, &data[..n])?;
             Ok(i32::try_from(n).unwrap_or(i32::MAX))
         },
     )?;
@@ -914,16 +1194,6 @@ fn define_wasi_imports(linker: &mut Linker<HostState>) -> wasmtime::Result<()> {
     linker.func_wrap("wasi_snapshot_preview1", "fd_write", wasi_fd_write)?;
     linker.func_wrap(
         "wasi_snapshot_preview1",
-        "fd_read",
-        |_caller: Caller<'_, HostState>,
-         _fd: i32,
-         _iovs: i32,
-         _iovs_len: i32,
-         _nread: i32|
-         -> i32 { WASI_ERRNO_SUCCESS },
-    )?;
-    linker.func_wrap(
-        "wasi_snapshot_preview1",
         "fd_close",
         |_caller: Caller<'_, HostState>, _fd: i32| -> i32 { WASI_ERRNO_SUCCESS },
     )?;
@@ -944,63 +1214,8 @@ fn define_wasi_imports(linker: &mut Linker<HostState>) -> wasmtime::Result<()> {
     )?;
     linker.func_wrap(
         "wasi_snapshot_preview1",
-        "fd_prestat_get",
-        |_caller: Caller<'_, HostState>, _fd: i32, _buf: i32| -> i32 { WASI_ERRNO_BADF },
-    )?;
-    linker.func_wrap(
-        "wasi_snapshot_preview1",
-        "fd_prestat_dir_name",
-        |_caller: Caller<'_, HostState>, _fd: i32, _path: i32, _path_len: i32| -> i32 {
-            WASI_ERRNO_BADF
-        },
-    )?;
-    linker.func_wrap(
-        "wasi_snapshot_preview1",
-        "args_sizes_get",
-        |mut caller: Caller<'_, HostState>,
-         argc: i32,
-         argv_buf_size: i32|
-         -> wasmtime::Result<i32> {
-            let memory = memory(&mut caller)?;
-            write_u32(&mut caller, &memory, argc, 0)?;
-            write_u32(&mut caller, &memory, argv_buf_size, 0)?;
-            Ok(WASI_ERRNO_SUCCESS)
-        },
-    )?;
-    linker.func_wrap(
-        "wasi_snapshot_preview1",
-        "args_get",
-        |_caller: Caller<'_, HostState>, _argv: i32, _argv_buf: i32| -> i32 { WASI_ERRNO_SUCCESS },
-    )?;
-    linker.func_wrap(
-        "wasi_snapshot_preview1",
-        "environ_sizes_get",
-        |mut caller: Caller<'_, HostState>, count: i32, buf_size: i32| -> wasmtime::Result<i32> {
-            let memory = memory(&mut caller)?;
-            write_u32(&mut caller, &memory, count, 0)?;
-            write_u32(&mut caller, &memory, buf_size, 0)?;
-            Ok(WASI_ERRNO_SUCCESS)
-        },
-    )?;
-    linker.func_wrap(
-        "wasi_snapshot_preview1",
-        "environ_get",
-        |_caller: Caller<'_, HostState>, _environ: i32, _environ_buf: i32| -> i32 {
-            WASI_ERRNO_SUCCESS
-        },
-    )?;
-    linker.func_wrap(
-        "wasi_snapshot_preview1",
         "clock_time_get",
         wasi_clock_time_get,
-    )?;
-    linker.func_wrap("wasi_snapshot_preview1", "random_get", wasi_random_get)?;
-    linker.func_wrap(
-        "wasi_snapshot_preview1",
-        "proc_exit",
-        |_caller: Caller<'_, HostState>, code: i32| -> wasmtime::Result<()> {
-            Err(wasmtime::Error::msg(format!("wasi proc_exit({code})")))
-        },
     )?;
     Ok(())
 }
@@ -1052,21 +1267,6 @@ fn wasi_clock_time_get(
         ptr_usize(result)?,
         &(nanos as u64).to_le_bytes(),
     )?;
-    Ok(WASI_ERRNO_SUCCESS)
-}
-
-fn wasi_random_get(mut caller: Caller<'_, HostState>, ptr: i32, len: i32) -> wasmtime::Result<i32> {
-    let mut out = vec![0_u8; usize_len(len)?];
-    for byte in &mut out {
-        let mut x = caller.data().rng;
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        caller.data_mut().rng = x;
-        *byte = x as u8;
-    }
-    let memory = memory(&mut caller)?;
-    memory.write(&mut caller, ptr_usize(ptr)?, &out)?;
     Ok(WASI_ERRNO_SUCCESS)
 }
 
@@ -1135,21 +1335,28 @@ struct NodeError {
     path: Option<String>,
 }
 
-fn handle_host_call(state: &mut HostState, op: &str, args: Value) -> HostResponse {
+enum HostCallDispatch {
+    Inline(HostResponse),
+    Deferred(DeferredFuture),
+}
+
+fn dispatch_host_call(
+    state: &mut HostState,
+    op: &str,
+    args: Value,
+    call_id: i32,
+) -> HostCallDispatch {
     if op == "global" {
-        match handle_js_global(state, &args) {
-            Ok(value) => HostResponse::value(value),
-            Err(err) => HostResponse::error(HostErrorPayload::from(err)),
-        }
+        dispatch_js_global(state, &args, call_id)
     } else if op == "fetch" {
-        match handle_fetch(state, &args) {
-            Ok(value) => HostResponse::value(value),
-            Err(err) => HostResponse::error(HostErrorPayload::from(err)),
-        }
+        dispatch_fetch(state, &args, call_id)
+    } else if call_id >= 0 {
+        dispatch_fs_deferred(state, op, &args)
     } else {
-        match handle_host_call_result(state, op, &args) {
-            Ok(value) => HostResponse::value(value),
-            Err(err) => HostResponse::error(err),
+        let host_runtime = state.host_runtime.clone();
+        match host_runtime.block_on(handle_fs_call_inline(state, op, &args)) {
+            Ok(value) => HostCallDispatch::Inline(HostResponse::value(value)),
+            Err(err) => HostCallDispatch::Inline(HostResponse::error(err)),
         }
     }
 }
@@ -1169,13 +1376,26 @@ struct FetchHostResponse {
     body: String,
 }
 
-fn handle_fetch(state: &mut HostState, args: &Value) -> Result<Value, HostError> {
-    let fetch = state.fetch.clone().ok_or_else(|| {
-        HostError::new("network is not available in this sandbox: no fetch handler registered")
-    })?;
-    let payload: FetchHostRequest = serde_json::from_value(args.clone())
-        .map_err(|err| HostError::new(format!("invalid fetch request: {err}")))?;
-    let body = payload
+fn dispatch_fetch(state: &HostState, args: &Value, call_id: i32) -> HostCallDispatch {
+    if call_id < 0 {
+        return HostCallDispatch::Inline(HostResponse::error(HostErrorPayload::from(
+            HostError::new("fetch exceeded the concurrent host call limit"),
+        )));
+    }
+    let Some(fetch) = state.fetch.clone() else {
+        return HostCallDispatch::Inline(HostResponse::error(HostErrorPayload::from(
+            HostError::new("network is not available in this sandbox: no fetch handler registered"),
+        )));
+    };
+    let payload: FetchHostRequest = match serde_json::from_value(args.clone()) {
+        Ok(payload) => payload,
+        Err(err) => {
+            return HostCallDispatch::Inline(HostResponse::error(HostErrorPayload::from(
+                HostError::new(format!("invalid fetch request: {err}")),
+            )));
+        }
+    };
+    let body = match payload
         .body
         .as_deref()
         .map(|body| {
@@ -1183,32 +1403,57 @@ fn handle_fetch(state: &mut HostState, args: &Value) -> Result<Value, HostError>
                 .decode(body)
                 .map_err(|_| HostError::new("invalid fetch request body encoding"))
         })
-        .transpose()?;
+        .transpose()
+    {
+        Ok(body) => body,
+        Err(err) => {
+            return HostCallDispatch::Inline(HostResponse::error(HostErrorPayload::from(err)));
+        }
+    };
     let request = FetchRequest {
         url: payload.url,
         method: payload.method,
         headers: payload.headers,
         body,
     };
-    let response =
-        match block_on_host_timeout(state, |context| fetch.fetch_with_context(request, context)) {
-            Ok(result) => result?,
-            Err(_) => return Err(HostError::new("fetch timed out")),
+    let fetch_response_bytes = state.fetch_response_bytes;
+    let host_response_bytes = state.host_response_bytes;
+    let context = child_host_context(state);
+    let guard = CancelOnDrop(context.clone());
+    let future = fetch.fetch_with_context(request, context.clone());
+    HostCallDispatch::Deferred(Box::pin(async move {
+        let _guard = guard;
+        let result = race_context_timeout(&context, future).await;
+        drop(_guard);
+        let response = match result {
+            Ok(Ok(response)) => {
+                if response.body.len() > fetch_response_bytes {
+                    HostResponse::error(HostErrorPayload::from(HostError::new(format!(
+                        "fetch response body exceeded limit of {fetch_response_bytes} bytes"
+                    ))))
+                } else if response.body.len() > host_response_bytes.saturating_sub(128) / 4 * 3 {
+                    HostResponse::error(HostErrorPayload::from(
+                        HostError::new(format!(
+                            "host response exceeded limit of {host_response_bytes} bytes"
+                        ))
+                        .with_code("E2BIG"),
+                    ))
+                } else {
+                    match fetch_response_json(response) {
+                        Ok(value) => HostResponse::value(value),
+                        Err(err) => HostResponse::error(HostErrorPayload::from(HostError::new(
+                            err.to_string(),
+                        ))),
+                    }
+                }
+            }
+            Ok(Err(err)) => HostResponse::error(HostErrorPayload::from(err)),
+            Err(HostCallTimeout) => {
+                HostResponse::error(HostErrorPayload::from(HostError::new("fetch timed out")))
+            }
         };
-    if response.body.len() > state.fetch_response_bytes {
-        return Err(HostError::new(format!(
-            "fetch response body exceeded limit of {} bytes",
-            state.fetch_response_bytes
-        )));
-    }
-    if response.body.len() > state.host_response_bytes.saturating_sub(128) / 4 * 3 {
-        return Err(HostError::new(format!(
-            "host response exceeded limit of {} bytes",
-            state.host_response_bytes
-        ))
-        .with_code("E2BIG"));
-    }
-    fetch_response_json(response).map_err(|err| HostError::new(err.to_string()))
+        DeferredOutcome::Response(response)
+    }))
 }
 
 fn fetch_response_json(response: FetchResponse) -> serde_json::Result<Value> {
@@ -1219,135 +1464,219 @@ fn fetch_response_json(response: FetchResponse) -> serde_json::Result<Value> {
     })
 }
 
-fn handle_js_global(state: &mut HostState, args: &Value) -> Result<Value, HostError> {
-    let name = args
-        .get("name")
-        .and_then(Value::as_str)
-        .ok_or_else(|| HostError::new("global host call requires a string name"))?;
-    let global = state
-        .globals
-        .get(name)
-        .cloned()
-        .ok_or_else(|| HostError::new(format!("unknown global '{name}'")))?;
+fn dispatch_js_global(state: &HostState, args: &Value, call_id: i32) -> HostCallDispatch {
+    let Some(name) = args.get("name").and_then(Value::as_str) else {
+        return HostCallDispatch::Inline(HostResponse::error(HostErrorPayload::from(
+            HostError::new("global host call requires a string name"),
+        )));
+    };
+    let Some(global) = state.globals.get(name).cloned() else {
+        return HostCallDispatch::Inline(HostResponse::error(HostErrorPayload::from(
+            HostError::new(format!("unknown global '{name}'")),
+        )));
+    };
+    if call_id < 0 {
+        return HostCallDispatch::Inline(HostResponse::error(HostErrorPayload::from(
+            HostError::new(format!(
+                "global '{name}' exceeded the concurrent host call limit"
+            )),
+        )));
+    }
     let payload = args.get("args").cloned().unwrap_or(Value::Null);
-    match block_on_host_timeout(state, |context| global.call_with_context(payload, context)) {
-        Ok(result) => result,
-        Err(_) => Err(HostError::new(format!("global '{name}' timed out"))),
+    let name_owned = name.to_owned();
+    let context = child_host_context(state);
+    let guard = CancelOnDrop(context.clone());
+    let future = global.call_with_context(payload, context.clone());
+    HostCallDispatch::Deferred(Box::pin(async move {
+        let _guard = guard;
+        let result = race_context_timeout(&context, future).await;
+        drop(_guard);
+        let response = match result {
+            Ok(Ok(value)) => HostResponse::value(value),
+            Ok(Err(err)) => HostResponse::error(HostErrorPayload::from(err)),
+            Err(HostCallTimeout) => HostResponse::error(HostErrorPayload::from(HostError::new(
+                format!("global '{name_owned}' timed out"),
+            ))),
+        };
+        DeferredOutcome::Response(response)
+    }))
+}
+
+fn dispatch_fs_deferred(state: &mut HostState, op: &str, args: &Value) -> HostCallDispatch {
+    match op {
+        "open" => {
+            if state.fds.len() + state.opening_fds >= state.max_open_files
+                || state.next_fd == i32::MAX
+            {
+                return HostCallDispatch::Inline(HostResponse::error(node_error(
+                    VfsError::new(Errno::ENOSPC),
+                    "open",
+                    None,
+                )));
+            }
+            let path = match string_arg(args, "path") {
+                Ok(path) => path,
+                Err(err) => return HostCallDispatch::Inline(HostResponse::error(err)),
+            };
+            let flags = match string_arg(args, "flags") {
+                Ok(flags) => flags,
+                Err(err) => return HostCallDispatch::Inline(HostResponse::error(err)),
+            };
+            let mode = match open_mode(&flags) {
+                Ok(mode) => mode,
+                Err(err) => {
+                    return HostCallDispatch::Inline(HostResponse::error(node_error(
+                        err,
+                        "open",
+                        Some(path),
+                    )));
+                }
+            };
+            state.opening_fds += 1;
+            let fs = state.fs.clone();
+            HostCallDispatch::Deferred(Box::pin(async move {
+                let result = fs.open(&path, mode).await;
+                DeferredOutcome::Opened { path, result }
+            }))
+        }
+        "read" => {
+            let fd = match i32_arg(args, "fd") {
+                Ok(fd) => fd,
+                Err(err) => return HostCallDispatch::Inline(HostResponse::error(err)),
+            };
+            let offset = match u64_arg(args, "position") {
+                Ok(offset) => offset,
+                Err(err) => return HostCallDispatch::Inline(HostResponse::error(err)),
+            };
+            let len = match usize_arg(args, "length") {
+                Ok(len) => len,
+                Err(err) => return HostCallDispatch::Inline(HostResponse::error(err)),
+            };
+            let Some(file) = state.fds.get(&fd).cloned() else {
+                return HostCallDispatch::Inline(HostResponse::error(node_error(
+                    VfsError::new(Errno::EBADF),
+                    "read",
+                    None,
+                )));
+            };
+            let read_offset = offset.unwrap_or(file.position);
+            let len = len.min(MAX_HOST_READ_BYTES).min(state.host_read_bytes());
+            let advance_fd = offset.is_none().then_some((fd, file.position));
+            let fs = state.fs.clone();
+            HostCallDispatch::Deferred(Box::pin(async move {
+                let result = fs.read_at(file.handle, read_offset, vec![0; len]).await;
+                DeferredOutcome::Read { advance_fd, result }
+            }))
+        }
+        "write" => {
+            let fd = match i32_arg(args, "fd") {
+                Ok(fd) => fd,
+                Err(err) => return HostCallDispatch::Inline(HostResponse::error(err)),
+            };
+            let data = match bytes_arg(args, "data") {
+                Ok(data) => data,
+                Err(err) => return HostCallDispatch::Inline(HostResponse::error(err)),
+            };
+            let offset = match u64_arg(args, "position") {
+                Ok(offset) => offset,
+                Err(err) => return HostCallDispatch::Inline(HostResponse::error(err)),
+            };
+            let Some(file) = state.fds.get(&fd).cloned() else {
+                return HostCallDispatch::Inline(HostResponse::error(node_error(
+                    VfsError::new(Errno::EBADF),
+                    "write",
+                    None,
+                )));
+            };
+            let write_offset = offset.unwrap_or(file.position);
+            let advance_fd = offset.is_none().then_some((fd, file.position));
+            let fs = state.fs.clone();
+            HostCallDispatch::Deferred(Box::pin(async move {
+                let result = fs.write_at(file.handle, write_offset, data).await;
+                DeferredOutcome::Write { advance_fd, result }
+            }))
+        }
+        "ftruncate" => {
+            let fd = match i32_arg(args, "fd") {
+                Ok(fd) => fd,
+                Err(err) => return HostCallDispatch::Inline(HostResponse::error(err)),
+            };
+            let len = match u64_arg(args, "len") {
+                Ok(len) => len.unwrap_or(0),
+                Err(err) => return HostCallDispatch::Inline(HostResponse::error(err)),
+            };
+            let Some(file) = state.fds.get(&fd).cloned() else {
+                return HostCallDispatch::Inline(HostResponse::error(node_error(
+                    VfsError::new(Errno::EBADF),
+                    "ftruncate",
+                    None,
+                )));
+            };
+            let fs = state.fs.clone();
+            HostCallDispatch::Deferred(Box::pin(async move {
+                let response = match fs.truncate(file.handle, len).await {
+                    Ok(()) => HostResponse::value(Value::Null),
+                    Err(err) => HostResponse::error(node_error(err, "ftruncate", None)),
+                };
+                DeferredOutcome::Response(response)
+            }))
+        }
+        "close" => {
+            let fd = match i32_arg(args, "fd") {
+                Ok(fd) => fd,
+                Err(err) => return HostCallDispatch::Inline(HostResponse::error(err)),
+            };
+            let Some(file) = state.fds.remove(&fd) else {
+                return HostCallDispatch::Inline(HostResponse::error(node_error(
+                    VfsError::new(Errno::EBADF),
+                    "close",
+                    None,
+                )));
+            };
+            let fs = state.fs.clone();
+            HostCallDispatch::Deferred(Box::pin(async move {
+                let response = match fs.close(file.handle).await {
+                    Ok(()) => HostResponse::value(Value::Null),
+                    Err(err) => HostResponse::error(node_error(err, "close", None)),
+                };
+                DeferredOutcome::Response(response)
+            }))
+        }
+        _ => {
+            let fs = state.fs.clone();
+            let op_owned = op.to_owned();
+            let args_owned = args.clone();
+            let host_read_bytes = state.host_read_bytes();
+            let host_input_bytes = state.host_input_bytes;
+            HostCallDispatch::Deferred(Box::pin(async move {
+                let response = match handle_fs_stateless(
+                    &fs,
+                    &op_owned,
+                    &args_owned,
+                    host_read_bytes,
+                    host_input_bytes,
+                )
+                .await
+                {
+                    Ok(value) => HostResponse::value(value),
+                    Err(err) => HostResponse::error(err),
+                };
+                DeferredOutcome::Response(response)
+            }))
+        }
     }
 }
 
-fn handle_host_call_result(
+async fn handle_fs_call_inline(
     state: &mut HostState,
     op: &str,
     args: &Value,
 ) -> Result<Value, NodeError> {
     match op {
-        "readFile" => {
-            let path = string_arg(args, "path")?;
-            let data = state
-                .block_on(state.fs.read_file_bounded(&path, state.host_read_bytes()))
-                .map_err(|err| node_error(err, "open", Some(path.clone())))?;
-            Ok(json!(base64_encode(&data)))
-        }
-        "writeFile" => {
-            let path = string_arg(args, "path")?;
-            let data = bytes_arg(args, "data")?;
-            state
-                .block_on(state.fs.write_file(&path, &data, false))
-                .map_err(|err| node_error(err, "open", Some(path)))?;
-            Ok(Value::Null)
-        }
-        "appendFile" => {
-            let path = string_arg(args, "path")?;
-            let data = bytes_arg(args, "data")?;
-            state
-                .block_on(state.fs.write_file(&path, &data, true))
-                .map_err(|err| node_error(err, "open", Some(path)))?;
-            Ok(Value::Null)
-        }
-        "mkdir" => {
-            let path = string_arg(args, "path")?;
-            if bool_arg(args, "recursive") {
-                mkdir_recursive(state, &path)?;
-            } else {
-                state
-                    .block_on(state.fs.mkdir(&path))
-                    .map_err(|err| node_error(err, "mkdir", Some(path)))?;
-            }
-            Ok(Value::Null)
-        }
-        "readdir" => {
-            let path = string_arg(args, "path")?;
-            let entries = state
-                .block_on(state.fs.readdir(&path))
-                .map_err(|err| node_error(err, "scandir", Some(path)))?;
-            if bool_arg(args, "withFileTypes") {
-                Ok(json!(
-                    entries
-                        .into_iter()
-                        .map(|entry| json!({
-                            "name": entry.name,
-                            "isFile": entry.metadata.file_type == FileType::File,
-                            "isDirectory": entry.metadata.file_type == FileType::Directory,
-                        }))
-                        .collect::<Vec<_>>()
-                ))
-            } else {
-                Ok(json!(
-                    entries
-                        .into_iter()
-                        .map(|entry| entry.name)
-                        .collect::<Vec<_>>()
-                ))
-            }
-        }
-        "stat" => {
-            let path = string_arg(args, "path")?;
-            let metadata = state
-                .block_on(state.fs.stat(&path))
-                .map_err(|err| node_error(err, "stat", Some(path)))?;
-            Ok(metadata_json(metadata))
-        }
-        "rename" => {
-            let from = string_arg(args, "from")?;
-            let to = string_arg(args, "to")?;
-            state
-                .block_on(state.fs.rename(&from, &to))
-                .map_err(|err| node_error(err, "rename", Some(from)))?;
-            Ok(Value::Null)
-        }
-        "rm" => {
-            let path = string_arg(args, "path")?;
-            match remove_path(state, &path, bool_arg(args, "recursive")) {
-                Ok(()) => Ok(Value::Null),
-                Err(err) if err.code == "ENOENT" && bool_arg(args, "force") => Ok(Value::Null),
-                Err(err) => Err(err),
-            }
-        }
-        "unlink" => {
-            let path = string_arg(args, "path")?;
-            state
-                .block_on(state.fs.unlink(&path))
-                .map_err(|err| node_error(err, "unlink", Some(path)))?;
-            Ok(Value::Null)
-        }
-        "rmdir" => {
-            let path = string_arg(args, "path")?;
-            if bool_arg(args, "recursive") {
-                remove_path(state, &path, true)?;
-            } else {
-                state
-                    .block_on(state.fs.rmdir(&path))
-                    .map_err(|err| node_error(err, "rmdir", Some(path)))?;
-            }
-            Ok(Value::Null)
-        }
-        "exists" => {
-            let path = string_arg(args, "path")?;
-            Ok(json!(state.block_on(state.fs.stat(&path)).is_ok()))
-        }
         "open" => {
-            if state.fds.len() >= state.max_open_files || state.next_fd == i32::MAX {
+            if state.fds.len() + state.opening_fds >= state.max_open_files
+                || state.next_fd == i32::MAX
+            {
                 return Err(node_error(VfsError::new(Errno::ENOSPC), "open", None));
             }
             let path = string_arg(args, "path")?;
@@ -1355,7 +1684,9 @@ fn handle_host_call_result(
             let mode =
                 open_mode(&flags).map_err(|err| node_error(err, "open", Some(path.clone())))?;
             let handle = state
-                .block_on(state.fs.open(&path, mode))
+                .fs
+                .open(&path, mode)
+                .await
                 .map_err(|err| node_error(err, "open", Some(path.clone())))?;
             let fd = state.next_fd;
             state.next_fd += 1;
@@ -1382,7 +1713,9 @@ fn handle_host_call_result(
             // currently occupies its original path. Short reads are valid.
             let len = len.min(MAX_HOST_READ_BYTES).min(state.host_read_bytes());
             let (mut data, n) = state
-                .block_on(state.fs.read_at(file.handle, read_offset, vec![0; len]))
+                .fs
+                .read_at(file.handle, read_offset, vec![0; len])
+                .await
                 .map_err(|err| node_error(err, "read", None))?;
             data.truncate(n);
             if offset.is_none() {
@@ -1402,7 +1735,9 @@ fn handle_host_call_result(
                 .ok_or_else(|| node_error(VfsError::new(Errno::EBADF), "write", None))?;
             let write_offset = offset.unwrap_or(file.position);
             let n = state
-                .block_on(state.fs.write_at(file.handle, write_offset, data))
+                .fs
+                .write_at(file.handle, write_offset, data)
+                .await
                 .map_err(|err| node_error(err, "write", None))?;
             if offset.is_none() {
                 state.fds.get_mut(&fd).expect("fd was validated").position =
@@ -1419,7 +1754,9 @@ fn handle_host_call_result(
                 .cloned()
                 .ok_or_else(|| node_error(VfsError::new(Errno::EBADF), "ftruncate", None))?;
             state
-                .block_on(state.fs.truncate(file.handle, len))
+                .fs
+                .truncate(file.handle, len)
+                .await
                 .map_err(|err| node_error(err, "ftruncate", None))?;
             Ok(Value::Null)
         }
@@ -1430,19 +1767,144 @@ fn handle_host_call_result(
                 .remove(&fd)
                 .ok_or_else(|| node_error(VfsError::new(Errno::EBADF), "close", None))?;
             state
-                .block_on(state.fs.close(file.handle))
+                .fs
+                .close(file.handle)
+                .await
                 .map_err(|err| node_error(err, "close", None))?;
             Ok(Value::Null)
+        }
+        _ => {
+            handle_fs_stateless(
+                &state.fs,
+                op,
+                args,
+                state.host_read_bytes(),
+                state.host_input_bytes,
+            )
+            .await
+        }
+    }
+}
+
+async fn handle_fs_stateless(
+    fs: &Fs,
+    op: &str,
+    args: &Value,
+    host_read_bytes: usize,
+    host_input_bytes: usize,
+) -> Result<Value, NodeError> {
+    match op {
+        "readFile" => {
+            let path = string_arg(args, "path")?;
+            let data = fs
+                .read_file_bounded(&path, host_read_bytes)
+                .await
+                .map_err(|err| node_error(err, "open", Some(path.clone())))?;
+            Ok(json!(base64_encode(&data)))
+        }
+        "writeFile" => {
+            let path = string_arg(args, "path")?;
+            let data = bytes_arg(args, "data")?;
+            fs.write_file(&path, &data, false)
+                .await
+                .map_err(|err| node_error(err, "open", Some(path)))?;
+            Ok(Value::Null)
+        }
+        "appendFile" => {
+            let path = string_arg(args, "path")?;
+            let data = bytes_arg(args, "data")?;
+            fs.write_file(&path, &data, true)
+                .await
+                .map_err(|err| node_error(err, "open", Some(path)))?;
+            Ok(Value::Null)
+        }
+        "mkdir" => {
+            let path = string_arg(args, "path")?;
+            if bool_arg(args, "recursive") {
+                mkdir_recursive(fs, &path).await?;
+            } else {
+                fs.mkdir(&path)
+                    .await
+                    .map_err(|err| node_error(err, "mkdir", Some(path)))?;
+            }
+            Ok(Value::Null)
+        }
+        "readdir" => {
+            let path = string_arg(args, "path")?;
+            let entries = fs
+                .readdir(&path)
+                .await
+                .map_err(|err| node_error(err, "scandir", Some(path)))?;
+            if bool_arg(args, "withFileTypes") {
+                Ok(json!(
+                    entries
+                        .into_iter()
+                        .map(|entry| json!({
+                            "name": entry.name,
+                            "isFile": entry.metadata.file_type == FileType::File,
+                            "isDirectory": entry.metadata.file_type == FileType::Directory,
+                        }))
+                        .collect::<Vec<_>>()
+                ))
+            } else {
+                Ok(json!(
+                    entries
+                        .into_iter()
+                        .map(|entry| entry.name)
+                        .collect::<Vec<_>>()
+                ))
+            }
+        }
+        "stat" => {
+            let path = string_arg(args, "path")?;
+            let metadata = fs
+                .stat(&path)
+                .await
+                .map_err(|err| node_error(err, "stat", Some(path)))?;
+            Ok(metadata_json(metadata))
+        }
+        "rename" => {
+            let from = string_arg(args, "from")?;
+            let to = string_arg(args, "to")?;
+            fs.rename(&from, &to)
+                .await
+                .map_err(|err| node_error(err, "rename", Some(from)))?;
+            Ok(Value::Null)
+        }
+        "rm" => {
+            let path = string_arg(args, "path")?;
+            match remove_path(fs, &path, bool_arg(args, "recursive")).await {
+                Ok(()) => Ok(Value::Null),
+                Err(err) if err.code == "ENOENT" && bool_arg(args, "force") => Ok(Value::Null),
+                Err(err) => Err(err),
+            }
+        }
+        "unlink" => {
+            let path = string_arg(args, "path")?;
+            fs.unlink(&path)
+                .await
+                .map_err(|err| node_error(err, "unlink", Some(path)))?;
+            Ok(Value::Null)
+        }
+        "rmdir" => {
+            let path = string_arg(args, "path")?;
+            if bool_arg(args, "recursive") {
+                remove_path(fs, &path, true).await?;
+            } else {
+                fs.rmdir(&path)
+                    .await
+                    .map_err(|err| node_error(err, "rmdir", Some(path)))?;
+            }
+            Ok(Value::Null)
+        }
+        "exists" => {
+            let path = string_arg(args, "path")?;
+            Ok(json!(fs.stat(&path).await.is_ok()))
         }
         "copyFile" => {
             let src = string_arg(args, "src")?;
             let dest = string_arg(args, "dest")?;
-            let data = state
-                .block_on(state.fs.read_file_bounded(&src, state.host_input_bytes))
-                .map_err(|err| node_error(err, "copyfile", Some(src)))?;
-            state
-                .block_on(state.fs.write_file(&dest, &data, false))
-                .map_err(|err| node_error(err, "copyfile", Some(dest)))?;
+            copy_file_streaming(fs, &src, &dest, host_input_bytes).await?;
             Ok(Value::Null)
         }
         _ => Err(node_error(
@@ -1453,20 +1915,136 @@ fn handle_host_call_result(
     }
 }
 
-fn mkdir_recursive(state: &HostState, path: &str) -> Result<(), NodeError> {
-    let resolved = state.fs.resolve(path);
+async fn copy_file_streaming(
+    fs: &Fs,
+    src: &str,
+    dest: &str,
+    max_bytes: usize,
+) -> Result<(), NodeError> {
+    let src_resolved = fs.resolve(src);
+    let dest_resolved = fs.resolve(dest);
+    let meta = fs
+        .stat(src)
+        .await
+        .map_err(|err| node_error(err, "copyfile", Some(src.to_owned())))?;
+    if meta.file_type == FileType::Directory {
+        return Err(node_error(
+            VfsError::new(Errno::EISDIR),
+            "copyfile",
+            Some(src.to_owned()),
+        ));
+    }
+    if meta.len > max_bytes as u64 {
+        return Err(node_error(
+            VfsError::new(Errno::EFBIG),
+            "copyfile",
+            Some(src.to_owned()),
+        ));
+    }
+    if src_resolved == dest_resolved {
+        let src_handle = fs
+            .open(src, OpenMode::read_only())
+            .await
+            .map_err(|err| node_error(err, "copyfile", Some(src.to_owned())))?;
+        let dest_check = fs.open(dest, OpenMode::write_only()).await;
+        let _ = fs.close(src_handle).await;
+        let dest_handle =
+            dest_check.map_err(|err| node_error(err, "copyfile", Some(dest.to_owned())))?;
+        fs.close(dest_handle)
+            .await
+            .map_err(|err| node_error(err, "copyfile", Some(dest.to_owned())))?;
+        return Ok(());
+    }
+    let src_handle = fs
+        .open(src, OpenMode::read_only())
+        .await
+        .map_err(|err| node_error(err, "copyfile", Some(src.to_owned())))?;
+    let dest_handle = match fs
+        .open(dest, OpenMode::write_only().create().truncate())
+        .await
+    {
+        Ok(handle) => handle,
+        Err(err) => {
+            let _ = fs.close(src_handle).await;
+            return Err(node_error(err, "copyfile", Some(dest.to_owned())));
+        }
+    };
+    let copy_result: Result<(), NodeError> = async {
+        let mut offset = 0_u64;
+        let mut read_buf = vec![0_u8; COPY_CHUNK_BYTES];
+        loop {
+            fs.checkpoint()
+                .await
+                .map_err(|err| node_error(err, "copyfile", Some(src.to_owned())))?;
+            let (buf, n) = fs
+                .read_at(src_handle, offset, read_buf)
+                .await
+                .map_err(|err| node_error(err, "copyfile", Some(src.to_owned())))?;
+            if n == 0 {
+                break;
+            }
+            let next_end = offset.saturating_add(n as u64);
+            if next_end > max_bytes as u64 {
+                return Err(node_error(
+                    VfsError::new(Errno::EFBIG),
+                    "copyfile",
+                    Some(src.to_owned()),
+                ));
+            }
+            let mut written = 0;
+            while written < n {
+                fs.checkpoint()
+                    .await
+                    .map_err(|err| node_error(err, "copyfile", Some(dest.to_owned())))?;
+                let count = fs
+                    .write_at(
+                        dest_handle,
+                        offset.saturating_add(written as u64),
+                        buf[written..n].to_vec(),
+                    )
+                    .await
+                    .map_err(|err| node_error(err, "copyfile", Some(dest.to_owned())))?;
+                if count == 0 {
+                    return Err(node_error(
+                        VfsError::new(Errno::ENOSPC),
+                        "copyfile",
+                        Some(dest.to_owned()),
+                    ));
+                }
+                written += count;
+            }
+            offset = next_end;
+            read_buf = buf;
+        }
+        Ok(())
+    }
+    .await;
+    let src_close = fs.close(src_handle).await;
+    if copy_result.is_err() {
+        let _ = fs.abort(dest_handle).await;
+        return copy_result;
+    }
+    fs.close(dest_handle)
+        .await
+        .map_err(|err| node_error(err, "copyfile", Some(dest.to_owned())))?;
+    src_close.map_err(|err| node_error(err, "copyfile", Some(src.to_owned())))
+}
+
+async fn mkdir_recursive(fs: &Fs, path: &str) -> Result<(), NodeError> {
+    let resolved = fs.resolve(path);
     if resolved == "/" {
         return Ok(());
     }
     let mut current = String::new();
     for part in resolved.trim_start_matches('/').split('/') {
+        fs.checkpoint()
+            .await
+            .map_err(|err| node_error(err, "mkdir", Some(path.to_owned())))?;
         current.push('/');
         current.push_str(part);
-        match state.block_on(state.fs.mkdir(&current)) {
+        match fs.mkdir(&current).await {
             Ok(()) => {}
-            Err(err) if err.errno() == Errno::EEXIST => match state
-                .block_on(state.fs.stat(&current))
-            {
+            Err(err) if err.errno() == Errno::EEXIST => match fs.stat(&current).await {
                 Ok(metadata) if metadata.file_type == FileType::Directory => {}
                 Ok(_) => return Err(node_error(err, "mkdir", Some(path.to_owned()))),
                 Err(stat_err) => return Err(node_error(stat_err, "mkdir", Some(path.to_owned()))),
@@ -1477,13 +2055,18 @@ fn mkdir_recursive(state: &HostState, path: &str) -> Result<(), NodeError> {
     Ok(())
 }
 
-fn remove_path(state: &HostState, path: &str, recursive: bool) -> Result<(), NodeError> {
-    let metadata = state
-        .block_on(state.fs.stat(path))
+async fn remove_path(fs: &Fs, path: &str, recursive: bool) -> Result<(), NodeError> {
+    fs.checkpoint()
+        .await
         .map_err(|err| node_error(err, "rm", Some(path.to_owned())))?;
-    if metadata.file_type == FileType::File {
-        return state
-            .block_on(state.fs.unlink(path))
+    let metadata = fs
+        .stat(path)
+        .await
+        .map_err(|err| node_error(err, "rm", Some(path.to_owned())))?;
+    if metadata.file_type != FileType::Directory {
+        return fs
+            .unlink(path)
+            .await
             .map_err(|err| node_error(err, "unlink", Some(path.to_owned())));
     }
     if !recursive {
@@ -1493,15 +2076,37 @@ fn remove_path(state: &HostState, path: &str, recursive: bool) -> Result<(), Nod
             Some(path.to_owned()),
         ));
     }
-    let entries = state
-        .block_on(state.fs.readdir(path))
-        .map_err(|err| node_error(err, "scandir", Some(path.to_owned())))?;
-    for entry in entries {
-        remove_path(state, &join_path(path, &entry.name), true)?;
+    let mut stack = vec![(path.to_owned(), false)];
+    while let Some((current, expanded)) = stack.pop() {
+        fs.checkpoint()
+            .await
+            .map_err(|err| node_error(err, "rm", Some(current.clone())))?;
+        if expanded {
+            fs.rmdir(&current)
+                .await
+                .map_err(|err| node_error(err, "rmdir", Some(current)))?;
+            continue;
+        }
+        let entries = fs
+            .readdir(&current)
+            .await
+            .map_err(|err| node_error(err, "scandir", Some(current.clone())))?;
+        stack.push((current.clone(), true));
+        for entry in entries {
+            let child = join_path(&current, &entry.name);
+            if entry.metadata.file_type == FileType::Directory {
+                stack.push((child, false));
+            } else {
+                fs.checkpoint()
+                    .await
+                    .map_err(|err| node_error(err, "unlink", Some(child.clone())))?;
+                fs.unlink(&child)
+                    .await
+                    .map_err(|err| node_error(err, "unlink", Some(child)))?;
+            }
+        }
     }
-    state
-        .block_on(state.fs.rmdir(path))
-        .map_err(|err| node_error(err, "rmdir", Some(path.to_owned())))
+    Ok(())
 }
 
 fn metadata_json(metadata: Metadata) -> Value {
@@ -1707,13 +2312,14 @@ mod tests {
         let threads = (0..8)
             .map(|_| {
                 let barrier = barrier.clone();
-                thread::spawn(move || {
+                std::thread::spawn(move || {
                     barrier.wait();
                     compiled_runtime().expect("initialize runtime")
                 })
             })
             .collect::<Vec<_>>();
         let runtime = compiled_runtime().expect("shared runtime");
+        let _epoch_guard = crate::wasm::activate_epoch_ticker().expect("activate epoch ticker");
         for thread in threads {
             let initialized = thread.join().expect("initialization did not panic");
             assert!(std::ptr::eq(initialized, runtime));
@@ -1738,7 +2344,7 @@ mod tests {
             .expect("export");
         let started = Instant::now();
         loop {
-            thread::sleep(EPOCH_TICK);
+            std::thread::sleep(EPOCH_TICK);
             if let Err(error) = run.call(&mut store, ()) {
                 assert!(is_epoch_timeout(&error), "{error}");
                 break;

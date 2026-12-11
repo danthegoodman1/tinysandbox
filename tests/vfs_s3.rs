@@ -6,7 +6,7 @@ use aws_sdk_s3::Client;
 use aws_sdk_s3::config::{BehaviorVersion, Credentials, Region};
 use aws_sdk_s3::primitives::ByteStream;
 use tinysandbox::sandbox::Sandbox;
-use tinysandbox::vfs::{Errno, FileType, OpenMode, S3Vfs, S3VfsConfig, Vfs};
+use tinysandbox::vfs::{AsyncVfs, Errno, FileType, OpenMode, S3Vfs, S3VfsConfig, VfsContext};
 
 const ALPHA: &[u8] = b"alpha\n";
 const NESTED: &[u8] = b"nested needle\nanother line\n";
@@ -130,36 +130,50 @@ fn assert_errno<T: std::fmt::Debug>(result: Result<T, tinysandbox::vfs::VfsError
     assert_eq!(result.expect_err("operation must fail").errno(), errno);
 }
 
-fn write_file(vfs: &S3Vfs, path: &str, data: &[u8]) -> Result<(), tinysandbox::vfs::VfsError> {
-    let handle = vfs.open(path, OpenMode::write_only().create().truncate())?;
+async fn write_file(
+    vfs: &S3Vfs,
+    path: &str,
+    data: &[u8],
+) -> Result<(), tinysandbox::vfs::VfsError> {
+    let ctx = VfsContext::unscoped();
+    let handle = vfs
+        .open(path, OpenMode::write_only().create().truncate(), &ctx)
+        .await?;
     let mut written = 0;
     let result = loop {
         if written >= data.len() {
             break Ok(());
         }
-        match vfs.write_at(handle, written as u64, &data[written..]) {
+        match vfs
+            .write_at(handle, written as u64, data[written..].to_vec(), &ctx)
+            .await
+        {
             Ok(count) => written += count,
             Err(err) => break Err(err),
         }
     };
-    result.and(vfs.close(handle))
+    result.and(vfs.close(handle, &ctx).await)
 }
 
-fn read_file(vfs: &S3Vfs, path: &str) -> Result<Vec<u8>, tinysandbox::vfs::VfsError> {
-    let handle = vfs.open(path, OpenMode::read_only())?;
+async fn read_file(vfs: &S3Vfs, path: &str) -> Result<Vec<u8>, tinysandbox::vfs::VfsError> {
+    let ctx = VfsContext::unscoped();
+    let handle = vfs.open(path, OpenMode::read_only(), &ctx).await?;
     let mut out = Vec::new();
     let mut buf = vec![0; 64 * 1024];
     loop {
-        match vfs.read_at(handle, out.len() as u64, &mut buf) {
-            Ok(0) => break,
-            Ok(count) => out.extend_from_slice(&buf[..count]),
+        match vfs.read_at(handle, out.len() as u64, buf, &ctx).await {
+            Ok((_, 0)) => break,
+            Ok((returned, count)) => {
+                out.extend_from_slice(&returned[..count]);
+                buf = returned;
+            }
             Err(err) => {
-                vfs.close(handle)?;
+                vfs.close(handle, &ctx).await?;
                 return Err(err);
             }
         }
     }
-    vfs.close(handle)?;
+    vfs.close(handle, &ctx).await?;
     Ok(out)
 }
 
@@ -191,11 +205,12 @@ async fn s3_compatible_adapter_vfs_and_sandbox_end_to_end() {
 
     let vfs = S3Vfs::new(client.clone(), &config.bucket, Some(&config.prefix))
         .expect("construct prefix-rooted S3 VFS");
+    let ctx = VfsContext::unscoped();
 
-    let root = vfs.stat("/").expect("stat virtual root");
+    let root = vfs.stat("/", &ctx).await.expect("stat virtual root");
     assert_eq!(root.file_type, FileType::Directory);
     assert_eq!(root.len, 0);
-    let entries = vfs.readdir("/").expect("list virtual root");
+    let entries = vfs.readdir("/", &ctx).await.expect("list virtual root");
     let actual = entries
         .iter()
         .map(|entry| {
@@ -217,11 +232,15 @@ async fn s3_compatible_adapter_vfs_and_sandbox_end_to_end() {
     );
 
     assert_eq!(
-        vfs.stat("/nested/data.txt").expect("stat nested file").len,
+        vfs.stat("/nested/data.txt", &ctx)
+            .await
+            .expect("stat nested file")
+            .len,
         NESTED.len() as u64
     );
     assert_eq!(
-        vfs.readdir("/nested")
+        vfs.readdir("/nested", &ctx)
+            .await
             .expect("list nested directory")
             .into_iter()
             .map(|entry| entry.name)
@@ -229,11 +248,12 @@ async fn s3_compatible_adapter_vfs_and_sandbox_end_to_end() {
         vec!["data.txt"]
     );
     assert!(
-        vfs.readdir("/empty-marker")
+        vfs.readdir("/empty-marker", &ctx)
+            .await
             .expect("list marker directory")
             .is_empty()
     );
-    assert_errno(vfs.stat("/root-secret.txt"), Errno::ENOENT);
+    assert_errno(vfs.stat("/root-secret.txt", &ctx).await, Errno::ENOENT);
     let sibling_name = format!(
         "{}-secret.txt",
         config
@@ -244,94 +264,130 @@ async fn s3_compatible_adapter_vfs_and_sandbox_end_to_end() {
             .expect("nonempty test prefix")
     );
     let traversal = format!("/../{sibling_name}");
-    assert_errno(vfs.stat(&traversal), Errno::ENOENT);
-    assert_errno(vfs.open(&traversal, OpenMode::read_only()), Errno::ENOENT);
+    assert_errno(vfs.stat(&traversal, &ctx).await, Errno::ENOENT);
+    assert_errno(
+        vfs.open(&traversal, OpenMode::read_only(), &ctx).await,
+        Errno::ENOENT,
+    );
     assert!(
-        vfs.readdir("/")
+        vfs.readdir("/", &ctx)
+            .await
             .expect("repeat root listing")
             .iter()
             .all(|entry| !entry.name.contains("secret"))
     );
 
     let handle = vfs
-        .open("/large.txt", OpenMode::read_only())
+        .open("/large.txt", OpenMode::read_only(), &ctx)
+        .await
         .expect("open structured object");
-    let mut middle = [0; 4096];
     let middle_offset = 65_537;
-    assert_eq!(
-        vfs.read_at(handle, middle_offset, &mut middle)
-            .expect("middle range"),
-        middle.len()
-    );
+    let (middle, middle_len) = vfs
+        .read_at(handle, middle_offset, vec![0; 4096], &ctx)
+        .await
+        .expect("middle range");
+    assert_eq!(middle_len, 4096);
     assert_eq!(
         &middle[..],
-        &large[middle_offset as usize..middle_offset as usize + middle.len()]
+        &large[middle_offset as usize..middle_offset as usize + 4096]
     );
-    let mut tail = [0; 64];
     let tail_offset = large.len() as u64 - 7;
-    assert_eq!(
-        vfs.read_at(handle, tail_offset, &mut tail)
-            .expect("tail range"),
-        7
-    );
+    let (tail, tail_len) = vfs
+        .read_at(handle, tail_offset, vec![0; 64], &ctx)
+        .await
+        .expect("tail range");
+    assert_eq!(tail_len, 7);
     assert_eq!(&tail[..7], &large[large.len() - 7..]);
-    assert_eq!(
-        vfs.read_at(handle, large.len() as u64, &mut tail)
-            .expect("EOF fast path"),
-        0
+    let (_, eof_len) = vfs
+        .read_at(handle, large.len() as u64, vec![0; 64], &ctx)
+        .await
+        .expect("EOF fast path");
+    assert_eq!(eof_len, 0);
+    assert_errno(
+        vfs.write_at(handle, 0, b"no".to_vec(), &ctx).await,
+        Errno::EBADF,
     );
-    assert_errno(vfs.write_at(handle, 0, b"no"), Errno::EBADF);
-    assert_errno(vfs.truncate(handle, 0), Errno::EINVAL);
-    vfs.close(handle).expect("close structured object");
-    assert_errno(vfs.read_at(handle, 0, &mut tail), Errno::EBADF);
-    assert_errno(vfs.close(handle), Errno::EBADF);
+    assert_errno(vfs.truncate(handle, 0, &ctx).await, Errno::EINVAL);
+    vfs.close(handle, &ctx)
+        .await
+        .expect("close structured object");
+    assert_errno(
+        vfs.read_at(handle, 0, vec![0; 64], &ctx).await,
+        Errno::EBADF,
+    );
+    assert_errno(vfs.close(handle, &ctx).await, Errno::EBADF);
 
     // Writes: a new object lands with one put and reads back through the VFS.
-    write_file(&vfs, "/created.txt", b"created payload\n").expect("create object");
+    write_file(&vfs, "/created.txt", b"created payload\n")
+        .await
+        .expect("create object");
     assert_eq!(
-        read_file(&vfs, "/created.txt").expect("read created object"),
+        read_file(&vfs, "/created.txt")
+            .await
+            .expect("read created object"),
         b"created payload\n"
     );
     assert_eq!(
-        vfs.stat("/created.txt").expect("stat created object").len,
+        vfs.stat("/created.txt", &ctx)
+            .await
+            .expect("stat created object")
+            .len,
         16
     );
 
     // Exclusive creation is enforced when the object lands.
     assert_errno(
-        vfs.open("/created.txt", OpenMode::write_only().create_new()),
+        vfs.open("/created.txt", OpenMode::write_only().create_new(), &ctx)
+            .await,
         Errno::EEXIST,
     );
 
     // Editing reads, modifies, and writes back the whole object.
     let edit = vfs
-        .open("/created.txt", OpenMode::read_write())
+        .open("/created.txt", OpenMode::read_write(), &ctx)
+        .await
         .expect("open for editing");
-    vfs.write_at(edit, 0, b"EDITED").expect("overwrite prefix");
-    vfs.close(edit).expect("write back edit");
+    vfs.write_at(edit, 0, b"EDITED".to_vec(), &ctx)
+        .await
+        .expect("overwrite prefix");
+    vfs.close(edit, &ctx).await.expect("write back edit");
     assert_eq!(
-        read_file(&vfs, "/created.txt").expect("read edited object"),
+        read_file(&vfs, "/created.txt")
+            .await
+            .expect("read edited object"),
         b"EDITEDd payload\n"
     );
 
     // Appending extends the object.
     let append = vfs
-        .open("/created.txt", OpenMode::write_only().create().append())
+        .open(
+            "/created.txt",
+            OpenMode::write_only().create().append(),
+            &ctx,
+        )
+        .await
         .expect("open for append");
-    vfs.write_at(append, 0, b"appended\n").expect("append");
-    vfs.close(append).expect("write back append");
+    vfs.write_at(append, 0, b"appended\n".to_vec(), &ctx)
+        .await
+        .expect("append");
+    vfs.close(append, &ctx).await.expect("write back append");
     assert_eq!(
-        read_file(&vfs, "/created.txt").expect("read appended object"),
+        read_file(&vfs, "/created.txt")
+            .await
+            .expect("read appended object"),
         b"EDITEDd payload\nappended\n"
     );
 
     // A touch of an existing object must not truncate it.
     let touched = vfs
-        .open("/created.txt", OpenMode::write_only().create())
+        .open("/created.txt", OpenMode::write_only().create(), &ctx)
+        .await
         .expect("touch existing object");
-    vfs.close(touched).expect("close touch");
+    vfs.close(touched, &ctx).await.expect("close touch");
     assert_eq!(
-        read_file(&vfs, "/created.txt").expect("read touched object"),
+        read_file(&vfs, "/created.txt")
+            .await
+            .expect("read touched object"),
         b"EDITEDd payload\nappended\n"
     );
 
@@ -340,56 +396,93 @@ async fn s3_compatible_adapter_vfs_and_sandbox_end_to_end() {
     let streamed: Vec<u8> = (0..12 * 1024 * 1024)
         .map(|index| (index % 251) as u8)
         .collect();
-    write_file(&vfs, "/streamed.bin", &streamed).expect("stream large object");
+    write_file(&vfs, "/streamed.bin", &streamed)
+        .await
+        .expect("stream large object");
     assert_eq!(
-        vfs.stat("/streamed.bin").expect("stat streamed object").len,
+        vfs.stat("/streamed.bin", &ctx)
+            .await
+            .expect("stat streamed object")
+            .len,
         streamed.len() as u64
     );
     assert_eq!(
-        read_file(&vfs, "/streamed.bin").expect("read streamed object"),
+        read_file(&vfs, "/streamed.bin")
+            .await
+            .expect("read streamed object"),
         streamed,
         "multipart parts reassemble in order"
     );
 
     // Directories are markers, and removing the last child keeps the directory.
-    vfs.mkdir("/made-dir").expect("mkdir");
-    assert!(vfs.stat("/made-dir").expect("stat new directory").is_dir());
-    assert_errno(vfs.mkdir("/made-dir"), Errno::EEXIST);
-    write_file(&vfs, "/made-dir/child.txt", b"child\n").expect("create nested object");
-    assert_errno(vfs.rmdir("/made-dir"), Errno::ENOTEMPTY);
-    vfs.unlink("/made-dir/child.txt").expect("unlink child");
+    vfs.mkdir("/made-dir", &ctx).await.expect("mkdir");
     assert!(
-        vfs.stat("/made-dir")
+        vfs.stat("/made-dir", &ctx)
+            .await
+            .expect("stat new directory")
+            .is_dir()
+    );
+    assert_errno(vfs.mkdir("/made-dir", &ctx).await, Errno::EEXIST);
+    write_file(&vfs, "/made-dir/child.txt", b"child\n")
+        .await
+        .expect("create nested object");
+    assert_errno(vfs.rmdir("/made-dir", &ctx).await, Errno::ENOTEMPTY);
+    vfs.unlink("/made-dir/child.txt", &ctx)
+        .await
+        .expect("unlink child");
+    assert!(
+        vfs.stat("/made-dir", &ctx)
+            .await
             .expect("emptied directory survives")
             .is_dir()
     );
-    assert!(vfs.readdir("/made-dir").expect("listing").is_empty());
+    assert!(
+        vfs.readdir("/made-dir", &ctx)
+            .await
+            .expect("listing")
+            .is_empty()
+    );
 
     // Renaming moves a file, then a whole directory tree.
-    write_file(&vfs, "/made-dir/moved.txt", b"moved\n").expect("create for rename");
-    vfs.rename("/made-dir/moved.txt", "/made-dir/renamed.txt")
+    write_file(&vfs, "/made-dir/moved.txt", b"moved\n")
+        .await
+        .expect("create for rename");
+    vfs.rename("/made-dir/moved.txt", "/made-dir/renamed.txt", &ctx)
+        .await
         .expect("rename file");
-    assert_errno(vfs.stat("/made-dir/moved.txt"), Errno::ENOENT);
+    assert_errno(vfs.stat("/made-dir/moved.txt", &ctx).await, Errno::ENOENT);
     assert_eq!(
-        read_file(&vfs, "/made-dir/renamed.txt").expect("read renamed object"),
+        read_file(&vfs, "/made-dir/renamed.txt")
+            .await
+            .expect("read renamed object"),
         b"moved\n"
     );
-    vfs.rename("/made-dir", "/moved-dir")
+    vfs.rename("/made-dir", "/moved-dir", &ctx)
+        .await
         .expect("rename directory");
-    assert_errno(vfs.stat("/made-dir"), Errno::ENOENT);
+    assert_errno(vfs.stat("/made-dir", &ctx).await, Errno::ENOENT);
     assert_eq!(
-        read_file(&vfs, "/moved-dir/renamed.txt").expect("read moved tree"),
+        read_file(&vfs, "/moved-dir/renamed.txt")
+            .await
+            .expect("read moved tree"),
         b"moved\n"
     );
 
     // Cleanup leaves the fixture as the read assertions found it.
-    vfs.unlink("/moved-dir/renamed.txt").expect("unlink moved");
-    vfs.rmdir("/moved-dir").expect("rmdir");
-    assert_errno(vfs.stat("/moved-dir"), Errno::ENOENT);
-    vfs.unlink("/streamed.bin").expect("unlink streamed object");
-    vfs.unlink("/created.txt").expect("unlink created object");
+    vfs.unlink("/moved-dir/renamed.txt", &ctx)
+        .await
+        .expect("unlink moved");
+    vfs.rmdir("/moved-dir", &ctx).await.expect("rmdir");
+    assert_errno(vfs.stat("/moved-dir", &ctx).await, Errno::ENOENT);
+    vfs.unlink("/streamed.bin", &ctx)
+        .await
+        .expect("unlink streamed object");
+    vfs.unlink("/created.txt", &ctx)
+        .await
+        .expect("unlink created object");
 
-    // A configured edit ceiling rejects staging a longer object.
+    // A configured edit ceiling allows ranged reads on unwritten r+ handles
+    // and rejects staging writes/truncates on longer objects with EFBIG.
     let capped = S3Vfs::with_config(
         config.client(),
         &config.bucket,
@@ -401,13 +494,26 @@ async fn s3_compatible_adapter_vfs_and_sandbox_end_to_end() {
     )
     .expect("construct edit-capped S3 VFS");
     let capped_handle = capped
-        .open("/large.txt", OpenMode::read_write())
+        .open("/large.txt", OpenMode::read_write(), &ctx)
+        .await
         .expect("open large object without staging it");
-    assert_errno(capped.read_at(capped_handle, 0, &mut [0; 8]), Errno::EFBIG);
-    capped.close(capped_handle).expect("close unstaged handle");
+    let (prefix, n) = capped
+        .read_at(capped_handle, 0, vec![0; 8], &ctx)
+        .await
+        .expect("unwritten r+ ranged read succeeds");
+    assert_eq!(&prefix[..n], &large[..8]);
+    assert_errno(
+        capped.write_at(capped_handle, 0, b"x".to_vec(), &ctx).await,
+        Errno::EFBIG,
+    );
+    capped
+        .close(capped_handle, &ctx)
+        .await
+        .expect("close unstaged handle");
     assert_eq!(
         capped
-            .stat("/large.txt")
+            .stat("/large.txt", &ctx)
+            .await
             .expect("large object untouched")
             .len,
         large.len() as u64
@@ -422,20 +528,28 @@ async fn s3_compatible_adapter_vfs_and_sandbox_end_to_end() {
     )
     .expect("construct read-only S3 VFS");
     assert_errno(
-        read_only.open("/alpha.txt", OpenMode::write_only()),
+        read_only
+            .open("/alpha.txt", OpenMode::write_only(), &ctx)
+            .await,
         Errno::EACCES,
     );
     assert_errno(
-        read_only.open("/new", OpenMode::write_only().create()),
+        read_only
+            .open("/new", OpenMode::write_only().create(), &ctx)
+            .await,
         Errno::EACCES,
     );
-    assert_errno(read_only.mkdir("/new-dir"), Errno::EACCES);
-    assert_errno(read_only.rename("/alpha.txt", "/renamed"), Errno::EACCES);
-    assert_errno(read_only.unlink("/alpha.txt"), Errno::EACCES);
-    assert_errno(read_only.rmdir("/nested"), Errno::EACCES);
+    assert_errno(read_only.mkdir("/new-dir", &ctx).await, Errno::EACCES);
+    assert_errno(
+        read_only.rename("/alpha.txt", "/renamed", &ctx).await,
+        Errno::EACCES,
+    );
+    assert_errno(read_only.unlink("/alpha.txt", &ctx).await, Errno::EACCES);
+    assert_errno(read_only.rmdir("/nested", &ctx).await, Errno::EACCES);
     assert_eq!(
         read_only
-            .stat("/alpha.txt")
+            .stat("/alpha.txt", &ctx)
+            .await
             .expect("read-only mount still reads")
             .len,
         ALPHA.len() as u64
@@ -443,7 +557,9 @@ async fn s3_compatible_adapter_vfs_and_sandbox_end_to_end() {
 
     let sandbox_vfs =
         S3Vfs::new(client, &config.bucket, Some(&config.prefix)).expect("construct sandbox S3 VFS");
-    let sandbox = Sandbox::builder().mount("workspace", sandbox_vfs).build();
+    let sandbox = Sandbox::builder()
+        .mount_async("workspace", sandbox_vfs)
+        .build();
     assert_eq!(
         sandbox
             .fs()
@@ -487,7 +603,7 @@ async fn s3_compatible_adapter_vfs_and_sandbox_end_to_end() {
     assert_eq!(removed.exit_code, 0, "{}", removed.stderr);
 
     let read_only_sandbox = Sandbox::builder()
-        .mount(
+        .mount_async(
             "workspace",
             S3Vfs::with_config(
                 config.client(),

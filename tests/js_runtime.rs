@@ -2376,7 +2376,7 @@ async fn js_does_not_start_a_filesystem_mutation_after_the_exec_deadline() {
         })
         .build();
     let result = sandbox
-        .exec("pause; js -e 'slow(); require(\"fs\").writeFileSync(\"/workspace/late\", \"bad\")'")
+        .exec("pause; js -e 'await slow(); require(\"fs\").writeFileSync(\"/workspace/late\", \"bad\")'")
         .await;
     assert_eq!(result.exit_code, 124, "{}", result.stderr);
     assert!(entered.load(Ordering::SeqCst), "host callback did not run");
@@ -2517,4 +2517,440 @@ async fn js_teardown_finishes_the_runs_that_ended_and_aborts_the_ones_cut_short(
             "{ending} released the handle the wrong way: {closed} closed, {aborted} aborted"
         );
     }
+}
+
+#[tokio::test]
+async fn js_read_write_supports_hex_and_base64_and_omits_question_mark_env() {
+    let sandbox = Sandbox::builder().build();
+    let result = sandbox
+        .exec(
+            r#"js -e '
+const fs = require("fs");
+fs.writeFileSync("/workspace/a.bin", "68656c6c6f", "hex");
+fs.writeFileSync("/workspace/b.bin", "d29ybGQ=", { encoding: "base64" });
+const out = {
+  hex: fs.readFileSync("/workspace/a.bin", "hex"),
+  b64: fs.readFileSync("/workspace/a.bin", { encoding: "base64" }),
+  bText: fs.readFileSync("/workspace/b.bin", "utf8"),
+  hasQuestion: Object.prototype.hasOwnProperty.call(process.env, "?"),
+};
+console.log(JSON.stringify(out));
+'"#,
+        )
+        .await;
+    assert_eq!(result.exit_code, 0, "stderr: {}", result.stderr);
+    assert_eq!(
+        result.stdout.trim(),
+        r#"{"hex":"68656c6c6f","b64":"aGVsbG8=","bText":"world","hasQuestion":false}"#
+    );
+}
+
+#[tokio::test]
+async fn js_reports_peak_wasm_memory_on_timeout() {
+    let mut limits = Limits::default();
+    limits.wall_time = Duration::from_millis(50);
+    let sandbox = Sandbox::builder().limits(limits).build();
+    let result = sandbox.exec("js -e 'while (true) {}'").await;
+    assert_eq!(result.exit_code, 124, "stderr: {}", result.stderr);
+    assert!(
+        result.metrics.peak_wasm_memory_bytes.unwrap_or(0) >= 19 * 64 * 1024,
+        "expected non-zero peak_wasm_memory_bytes on timeout, got {:?}",
+        result.metrics.peak_wasm_memory_bytes
+    );
+}
+
+#[tokio::test]
+async fn js_runs_concurrent_globals_fetch_and_fs_promises_in_parallel() {
+    use tinysandbox::vfs::{
+        AsyncVfs, DirEntry, FileHandle, Metadata, VfsContext, VfsFuture, VfsStats,
+    };
+
+    struct DelayedReadVfs {
+        inner: InMemoryVfs,
+        delay: Duration,
+    }
+
+    impl AsyncVfs for DelayedReadVfs {
+        fn stat<'a>(&'a self, path: &'a str, _ctx: &'a VfsContext) -> VfsFuture<'a, Metadata> {
+            Box::pin(async move { self.inner.stat(path) })
+        }
+        fn readdir<'a>(
+            &'a self,
+            path: &'a str,
+            _ctx: &'a VfsContext,
+        ) -> VfsFuture<'a, Vec<DirEntry>> {
+            Box::pin(async move { self.inner.readdir(path) })
+        }
+        fn mkdir<'a>(&'a self, path: &'a str, _ctx: &'a VfsContext) -> VfsFuture<'a, ()> {
+            Box::pin(async move { self.inner.mkdir(path) })
+        }
+        fn rename<'a>(
+            &'a self,
+            from: &'a str,
+            to: &'a str,
+            _ctx: &'a VfsContext,
+        ) -> VfsFuture<'a, ()> {
+            Box::pin(async move { self.inner.rename(from, to) })
+        }
+        fn unlink<'a>(&'a self, path: &'a str, _ctx: &'a VfsContext) -> VfsFuture<'a, ()> {
+            Box::pin(async move { self.inner.unlink(path) })
+        }
+        fn rmdir<'a>(&'a self, path: &'a str, _ctx: &'a VfsContext) -> VfsFuture<'a, ()> {
+            Box::pin(async move { self.inner.rmdir(path) })
+        }
+        fn open<'a>(
+            &'a self,
+            path: &'a str,
+            mode: OpenMode,
+            _ctx: &'a VfsContext,
+        ) -> VfsFuture<'a, FileHandle> {
+            Box::pin(async move { self.inner.open(path, mode) })
+        }
+        fn read_at<'a>(
+            &'a self,
+            handle: FileHandle,
+            offset: u64,
+            buf: Vec<u8>,
+            _ctx: &'a VfsContext,
+        ) -> VfsFuture<'a, (Vec<u8>, usize)> {
+            let delay = self.delay;
+            Box::pin(async move {
+                if offset == 0 {
+                    tokio::time::sleep(delay).await;
+                }
+                let mut buf = buf;
+                let n = self.inner.read_at(handle, offset, &mut buf)?;
+                Ok((buf, n))
+            })
+        }
+        fn write_at<'a>(
+            &'a self,
+            handle: FileHandle,
+            offset: u64,
+            data: Vec<u8>,
+            _ctx: &'a VfsContext,
+        ) -> VfsFuture<'a, usize> {
+            Box::pin(async move { self.inner.write_at(handle, offset, &data) })
+        }
+        fn truncate<'a>(
+            &'a self,
+            handle: FileHandle,
+            len: u64,
+            _ctx: &'a VfsContext,
+        ) -> VfsFuture<'a, ()> {
+            Box::pin(async move { self.inner.truncate(handle, len) })
+        }
+        fn close<'a>(&'a self, handle: FileHandle, _ctx: &'a VfsContext) -> VfsFuture<'a, ()> {
+            Box::pin(async move { self.inner.close(handle) })
+        }
+        fn stats<'a>(&'a self, _ctx: &'a VfsContext) -> Option<VfsFuture<'a, VfsStats>> {
+            Some(Box::pin(async move { self.inner.stats() }))
+        }
+    }
+
+    warm_js_runtime().await;
+    let inner = InMemoryVfs::default();
+    write_vfs_file(&inner, "/f1", b"file-1");
+    write_vfs_file(&inner, "/f2", b"file-2");
+    let delayed = DelayedReadVfs {
+        inner,
+        delay: Duration::from_millis(120),
+    };
+    let sandbox = Sandbox::builder()
+        .mount_async("delayed", delayed)
+        .js_global("slow", |arg| async move {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            Ok(arg)
+        })
+        .js_global("fast", |arg| async move {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            Ok(arg)
+        })
+        .fetch(|req| async move {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            Ok(FetchResponse {
+                status: 200,
+                headers: Vec::new(),
+                body: req.url.into_bytes(),
+            })
+        })
+        .build();
+
+    let script = r#"
+const fsp = require('fs/promises')
+const order = []
+const tracked = (label, p) => p.then(v => { order.push(label); return v })
+const results = await Promise.all([
+  tracked('g1', slow('A')),
+  tracked('g2', slow('B')),
+  tracked('fast', fast('F')),
+  tracked('u1', fetch('https://a.test/1').then(r => r.text())),
+  tracked('u2', fetch('https://b.test/2').then(r => r.text())),
+  tracked('f1', fsp.readFile('/delayed/f1', 'utf8')),
+  tracked('f2', fsp.readFile('/delayed/f2', 'utf8')),
+])
+console.log(JSON.stringify({ results, first: order[0] }))
+"#;
+
+    let started = Instant::now();
+    let result = sandbox
+        .exec(&format!("js -e '{}'", shell_single_quote(script)))
+        .await;
+    let elapsed = started.elapsed();
+
+    assert_eq!(result.exit_code, 0, "stderr: {}", result.stderr);
+    // 6 calls x 120ms would take >= 720ms sequentially; concurrently they overlap in ~120ms.
+    assert!(
+        elapsed < Duration::from_millis(500),
+        "expected concurrent hostcalls (<500ms), took {elapsed:?}"
+    );
+    let parsed: Value = serde_json::from_str(result.stdout.trim()).expect("valid JSON");
+    assert_eq!(parsed["first"], "fast");
+    assert_eq!(
+        parsed["results"],
+        json!([
+            "A",
+            "B",
+            "F",
+            "https://a.test/1",
+            "https://b.test/2",
+            "file-1",
+            "file-2",
+        ])
+    );
+}
+
+#[tokio::test]
+async fn js_promise_race_with_timers_and_concurrent_limit_work_cleanly() {
+    warm_js_runtime().await;
+    let sandbox = Sandbox::builder()
+        .js_global("slow", |_arg| async {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            Ok(json!("slow"))
+        })
+        .js_global("brief", |arg| async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            Ok(arg)
+        })
+        .fetch(|_req| async {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            Ok(FetchResponse {
+                status: 200,
+                headers: Vec::new(),
+                body: b"ok".to_vec(),
+            })
+        })
+        .build();
+
+    // 1. Promise.race with timers/promises + process.exit terminates early.
+    let started = Instant::now();
+    let race = sandbox
+        .exec(
+            r#"js -e '
+const tp = require("timers/promises")
+const winner = await Promise.race([slow(), tp.setTimeout(20, "timer")])
+console.log(winner)
+process.exit(0)
+'"#,
+        )
+        .await;
+    assert_eq!(race.exit_code, 0, "stderr: {}", race.stderr);
+    assert_eq!(race.stdout, "timer\n");
+    assert!(
+        started.elapsed() < Duration::from_millis(350),
+        "Promise.race waited on slow global: {:?}",
+        started.elapsed()
+    );
+
+    // 2. Interval ticks keep firing while awaiting a deferred host global.
+    let ticks = sandbox
+        .exec(
+            r#"js -e '
+let count = 0
+const id = setInterval(() => count++, 5)
+const out = await brief("done")
+clearInterval(id)
+console.log(out, count >= 1)
+'"#,
+        )
+        .await;
+    assert_eq!(ticks.exit_code, 0, "stderr: {}", ticks.stderr);
+    assert_eq!(ticks.stdout, "done true\n");
+
+    // 3. Exceeding 64 concurrent host calls fails extra calls cleanly instead of hanging.
+    let overflow = sandbox
+        .exec(
+            r#"js -e '
+const settled = await Promise.allSettled(
+  Array.from({ length: 68 }, (_, i) => i % 2 === 0 ? brief(i) : fetch("https://example.test/" + i).then(r => r.text()))
+)
+const fulfilled = settled.filter(s => s.status === "fulfilled").length
+const rejected = settled.filter(s => s.status === "rejected").length
+console.log(fulfilled, rejected)
+'"#,
+        )
+        .await;
+    assert_eq!(overflow.exit_code, 0, "stderr: {}", overflow.stderr);
+    assert_eq!(overflow.stdout, "64 4\n");
+}
+
+#[tokio::test]
+async fn js_4mib_utf8_roundtrip_fits_inside_32mib_wasm_memory_cap() {
+    let mut limits = Limits::default();
+    limits.wasm_memory_bytes = 32 * 1024 * 1024;
+    limits.host_input_bytes = 8 * 1024 * 1024;
+    let sandbox = Sandbox::builder().limits(limits).build();
+    let script = r#"
+const fs = require('fs')
+const text = 'abcdef01'.repeat(512 * 1024)
+fs.writeFileSync('/workspace/big.txt', text, 'utf8')
+const back = fs.readFileSync('/workspace/big.txt', 'utf8')
+console.log(back.length, back === text)
+"#;
+    let result = sandbox
+        .exec(&format!("js -e '{}'", shell_single_quote(script)))
+        .await;
+    assert_eq!(result.exit_code, 0, "stderr: {}", result.stderr);
+    assert_eq!(result.stdout, "4194304 true\n");
+    let peak = result.metrics.peak_wasm_memory_bytes.unwrap_or(0);
+    assert!(
+        peak > 0 && peak <= 32 * 1024 * 1024,
+        "expected peak wasm memory <= 32 MiB, got {peak}"
+    );
+}
+
+#[tokio::test]
+async fn js_codecs_match_node_on_malformed_utf8_surrogates_and_invalid_hex_base64() {
+    // Expected outputs verified against Node v24.
+    let sandbox = Sandbox::builder().build();
+    let script = r#"
+const cases = [
+  [0xe2, 0x82],
+  [0xe2, 0x28, 0xa1],
+  [0xf0, 0x9f, 0x98],
+  [0xf0, 0x28, 0x8c, 0x28],
+  [0xed, 0xa0, 0x80],
+  [0xc0, 0xaf],
+  [0xe0, 0x80, 0xaf],
+  [0xf4, 0x90, 0x80, 0x80],
+  [0x80, 0xbf, 0xfe, 0xff],
+  [0xf0, 0x9f, 0x99, 0x82],
+]
+const decoded = cases.map(bytes =>
+  Array.from(Buffer.from(bytes).toString('utf8')).map(ch => ch.codePointAt(0))
+)
+const unpairedHigh = Array.from(Buffer.from('\ud800', 'utf8'))
+const unpairedLow = Array.from(Buffer.from('\udc00', 'utf8'))
+const highAscii = Array.from(Buffer.from('\ud800A', 'utf8'))
+const badB64 = ['AA=A', '====', 'AAA=AAAA', 'abc', '!!!!'].map(s => {
+  try { Buffer.from(s, 'base64'); return false } catch (e) { return e instanceof TypeError }
+})
+const badHex = ['1g', '0', 'zz', '0x'].map(s => {
+  try { Buffer.from(s, 'hex'); return false } catch (e) { return e instanceof TypeError }
+})
+const goodHex = Buffer.from('DeAdBeEf', 'hex').toString('hex')
+console.log(JSON.stringify({ decoded, unpairedHigh, unpairedLow, highAscii, badB64, badHex, goodHex }))
+"#;
+    let result = sandbox
+        .exec(&format!("js -e '{}'", shell_single_quote(script)))
+        .await;
+    assert_eq!(result.exit_code, 0, "stderr: {}", result.stderr);
+    let parsed: Value = serde_json::from_str(result.stdout.trim()).expect("valid JSON");
+    assert_eq!(
+        parsed,
+        json!({
+            "decoded": [
+                [0xFFFD],
+                [0xFFFD, 0x0028, 0xFFFD],
+                [0xFFFD],
+                [0xFFFD, 0x0028, 0xFFFD, 0x0028],
+                [0xFFFD, 0xFFFD, 0xFFFD],
+                [0xFFFD, 0xFFFD],
+                [0xFFFD, 0xFFFD, 0xFFFD],
+                [0xFFFD, 0xFFFD, 0xFFFD, 0xFFFD],
+                [0xFFFD, 0xFFFD, 0xFFFD, 0xFFFD],
+                [0x1F642],
+            ],
+            "unpairedHigh": [0xEF, 0xBF, 0xBD],
+            "unpairedLow": [0xEF, 0xBF, 0xBD],
+            "highAscii": [0xEF, 0xBF, 0xBD, 0x41],
+            "badB64": [true, true, true, true, true],
+            "badHex": [true, true, true, true],
+            "goodHex": "deadbeef",
+        })
+    );
+}
+
+#[tokio::test]
+async fn js_copy_file_streams_multi_chunk_handles_same_path_and_enforces_limit() {
+    let vfs = Arc::new(InMemoryVfs::default());
+    let payload: Vec<u8> = (0..(200 * 1024)).map(|i| (i % 251) as u8).collect();
+    write_vfs_file(vfs.as_ref(), "/src.bin", &payload);
+    let mut limits = Limits::default();
+    limits.host_input_bytes = 256 * 1024;
+    let sandbox = Sandbox::builder()
+        .mount_arc("workspace", vfs.clone())
+        .limits(limits)
+        .build();
+    let result = sandbox
+        .exec(
+            r#"js -e '
+const fs = require("fs")
+fs.copyFileSync("/workspace/src.bin", "/workspace/dst1.bin")
+await fs.promises.copyFile("/workspace/dst1.bin", "/workspace/dst2.bin")
+fs.copyFileSync("/workspace/dst2.bin", "/workspace/dst2.bin")
+console.log("ok")
+'"#,
+        )
+        .await;
+    assert_eq!(result.exit_code, 0, "stderr: {}", result.stderr);
+    assert_eq!(result.stdout, "ok\n");
+    assert_eq!(read_vfs_file(vfs.as_ref(), "/dst1.bin"), payload);
+    assert_eq!(read_vfs_file(vfs.as_ref(), "/dst2.bin"), payload);
+
+    // File larger than host_input_bytes must fail with EFBIG without truncating dest.
+    let mut tight = Limits::default();
+    tight.host_input_bytes = 64 * 1024;
+    let tight_sandbox = Sandbox::builder()
+        .mount_arc("workspace", vfs.clone())
+        .limits(tight)
+        .build();
+    let over = tight_sandbox
+        .exec(
+            r#"js -e '
+const fs = require("fs")
+try { fs.copyFileSync("/workspace/src.bin", "/workspace/over.bin"); console.log("unexpected") }
+catch (e) { console.log(e.code) }
+'"#,
+        )
+        .await;
+    assert_eq!(over.exit_code, 0, "stderr: {}", over.stderr);
+    assert_eq!(over.stdout, "EFBIG\n");
+    assert!(vfs.stat("/over.bin").is_err());
+}
+
+#[tokio::test]
+async fn js_rm_recursive_handles_deep_directory_tree_iteratively() {
+    let sandbox = Sandbox::builder().build();
+    let result = sandbox
+        .exec(
+            r#"js -e '
+const fs = require("fs")
+let p = "/workspace/deep"
+for (let i = 0; i < 60; i++) {
+  p += "/d" + i
+}
+fs.mkdirSync(p, { recursive: true })
+fs.writeFileSync(p + "/leaf.txt", "leaf")
+fs.rmSync("/workspace/deep", { recursive: true })
+console.log(fs.existsSync("/workspace/deep"))
+await fs.promises.mkdir(p, { recursive: true })
+await fs.promises.writeFile(p + "/leaf.txt", "leaf")
+await fs.promises.rm("/workspace/deep", { recursive: true })
+console.log(fs.existsSync("/workspace/deep"))
+'"#,
+        )
+        .await;
+    assert_eq!(result.exit_code, 0, "stderr: {}", result.stderr);
+    assert_eq!(result.stdout, "false\nfalse\n");
 }

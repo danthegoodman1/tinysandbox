@@ -650,13 +650,13 @@ async fn main() {
         .js_global("secret_get", |_args| async { Ok(json!({ "value": "redacted" })) })
         .js_prelude(
             "const secretGet = globalThis.secret_get; \
-             globalThis.readSecret = () => secretGet({}).value; \
+             globalThis.readSecret = async () => (await secretGet({})).value; \
              delete globalThis.secret_get",
         )
         .build();
 
     let result = sandbox
-        .exec("js -e 'console.log(readSecret(), typeof secret_get)'")
+        .exec("js -e 'console.log(await readSecret(), typeof secret_get)'")
         .await;
     assert_eq!(result.stdout, "redacted undefined\n");
 }
@@ -674,10 +674,10 @@ const sandbox = new Sandbox({
     secretGet: () => ({ value: 'redacted' })
   },
   jsPrelude:
-    'const secretGet = globalThis.secretGet; globalThis.readSecret = () => secretGet({}).value; delete globalThis.secretGet'
+    'const secretGet = globalThis.secretGet; globalThis.readSecret = async () => (await secretGet({})).value; delete globalThis.secretGet'
 })
 
-const result = await sandbox.exec("js -e 'console.log(readSecret(), typeof secretGet)'")
+const result = await sandbox.exec("js -e 'console.log(await readSecret(), typeof secretGet)'")
 console.assert(result.stdout === 'redacted undefined\n')
 ```
 
@@ -770,7 +770,7 @@ By default, a sandbox has one in-memory `workspace` mount and starts with
 ```rust ignore
 let sandbox = Sandbox::builder()
     .mount("workspace", LocalVfs::new("/srv/job/workspace")?)
-    .mount("input", S3Vfs::new(client, "agent-inputs", Some("job-42"))?)
+    .mount_async("input", S3Vfs::new(client, "agent-inputs", Some("job-42"))?)
     .cwd("/workspace")
     .build();
 ```
@@ -907,8 +907,9 @@ discarded and any multipart upload is aborted on a best-effort basis. Close
 consumes the handle even on failure. Catching a write error in a guest cannot
 make teardown publish a partial replacement; the original object stays intact.
 
-Handles that never write cost nothing extra: `touch` on an existing object and
-a read-write open that is only read never download or replace it.
+Handles that never write cost nothing extra: `touch` on an existing object never
+downloads or replaces it, and a read-write open that is only read serves ranged
+reads directly without buffering the whole object or replacing it.
 
 Writes carry preconditions so a concurrent replacement fails instead of being
 silently overwritten: `If-None-Match: *` makes `create_new` a real exclusive
@@ -950,7 +951,7 @@ async fn run_with_client(client: Client) -> Result<(), Box<dyn std::error::Error
     let vfs = S3Vfs::new(client, "agent-workspaces", Some("tenant-42/jobs/current"))?;
     let sandbox = Sandbox::builder()
         .clear_mounts()
-        .mount("workspace", vfs)
+        .mount_async("workspace", vfs)
         .cwd("/workspace")
         .build();
 
@@ -968,7 +969,10 @@ async fn run_read_only(client: Client) -> Result<(), Box<dyn std::error::Error>>
         Some("tenant-42/jobs/current"),
         S3VfsConfig::read_only(),
     )?;
-    let sandbox = Sandbox::builder().clear_mounts().mount("input", vfs).build();
+    let sandbox = Sandbox::builder()
+        .clear_mounts()
+        .mount_async("input", vfs)
+        .build();
     println!("{}", sandbox.exec("cat /input/spec.md").await.stdout);
     Ok(())
 }

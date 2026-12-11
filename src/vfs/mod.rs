@@ -12,13 +12,22 @@ mod path;
 
 use std::error::Error;
 use std::fmt;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
 
 #[cfg(unix)]
 pub use local::LocalVfs;
 pub use mem::{InMemoryVfs, InMemoryVfsSnapshot, VfsQuota, VfsStats};
-pub use mount::MountedVfs;
+pub use mount::{MountEntry, MountedVfs};
 #[cfg(feature = "s3")]
 pub use s3::{S3Vfs, S3VfsConfig};
+
+/// Cooperative cancellation and deadline context passed to [`AsyncVfs`] operations.
+pub type VfsContext = crate::sandbox::HostContext;
+
+/// Boxed future returned by [`AsyncVfs`] operations.
+pub type VfsFuture<'a, T> = Pin<Box<dyn Future<Output = VfsResult<T>> + Send + 'a>>;
 
 /// Result type returned by VFS operations.
 pub type VfsResult<T> = Result<T, VfsError>;
@@ -354,6 +363,235 @@ pub trait Vfs: Send + Sync {
     /// Returns quota usage when the implementation can report it.
     fn stats(&self) -> Option<VfsResult<VfsStats>> {
         None
+    }
+}
+
+/// Asynchronous, handle-and-offset virtual filesystem interface.
+///
+/// Networked and event-loop backends (such as `S3Vfs` and Node custom JS VFS
+/// mounts) implement `AsyncVfs` directly on the caller's async runtime and
+/// observe cooperative cancellation through [`VfsContext`]. Synchronous
+/// backends (such as [`InMemoryVfs`] and [`LocalVfs`]) continue to implement
+/// [`Vfs`] and can be adapted via [`SyncVfsAdapter`].
+pub trait AsyncVfs: Send + Sync {
+    /// Returns metadata for an absolute path.
+    fn stat<'a>(&'a self, path: &'a str, ctx: &'a VfsContext) -> VfsFuture<'a, Metadata>;
+
+    /// Lists immediate children of a directory path.
+    fn readdir<'a>(&'a self, path: &'a str, ctx: &'a VfsContext) -> VfsFuture<'a, Vec<DirEntry>>;
+
+    /// Creates an empty directory.
+    fn mkdir<'a>(&'a self, path: &'a str, ctx: &'a VfsContext) -> VfsFuture<'a, ()>;
+
+    /// Renames a file or directory.
+    fn rename<'a>(&'a self, from: &'a str, to: &'a str, ctx: &'a VfsContext) -> VfsFuture<'a, ()>;
+
+    /// Removes a file path.
+    fn unlink<'a>(&'a self, path: &'a str, ctx: &'a VfsContext) -> VfsFuture<'a, ()>;
+
+    /// Removes an empty directory path.
+    fn rmdir<'a>(&'a self, path: &'a str, ctx: &'a VfsContext) -> VfsFuture<'a, ()>;
+
+    /// Opens a file handle.
+    fn open<'a>(
+        &'a self,
+        path: &'a str,
+        mode: OpenMode,
+        ctx: &'a VfsContext,
+    ) -> VfsFuture<'a, FileHandle>;
+
+    /// Reads from a handle at `offset` into `buf`, returning `(buf, bytes_read)`.
+    fn read_at<'a>(
+        &'a self,
+        handle: FileHandle,
+        offset: u64,
+        buf: Vec<u8>,
+        ctx: &'a VfsContext,
+    ) -> VfsFuture<'a, (Vec<u8>, usize)>;
+
+    /// Writes `data` through a handle at `offset`.
+    fn write_at<'a>(
+        &'a self,
+        handle: FileHandle,
+        offset: u64,
+        data: Vec<u8>,
+        ctx: &'a VfsContext,
+    ) -> VfsFuture<'a, usize>;
+
+    /// Changes the length of a file opened for writing.
+    fn truncate<'a>(
+        &'a self,
+        handle: FileHandle,
+        len: u64,
+        ctx: &'a VfsContext,
+    ) -> VfsFuture<'a, ()>;
+
+    /// Closes a file handle, publishing staged writes when supported.
+    fn close<'a>(&'a self, handle: FileHandle, ctx: &'a VfsContext) -> VfsFuture<'a, ()>;
+
+    /// Releases a handle without publishing staged writes when supported.
+    fn abort<'a>(&'a self, handle: FileHandle, ctx: &'a VfsContext) -> VfsFuture<'a, ()> {
+        self.close(handle, ctx)
+    }
+
+    /// Returns quota usage when the implementation can report it.
+    fn stats<'a>(&'a self, _ctx: &'a VfsContext) -> Option<VfsFuture<'a, VfsStats>> {
+        None
+    }
+}
+
+/// Adapts a synchronous [`Vfs`] implementation to [`AsyncVfs`].
+///
+/// Operations marked fast by [`Vfs::is_fast_path`] / [`Vfs::is_fast_handle`]
+/// run inline without hopping threads; blocking operations run via
+/// `tokio::task::spawn_blocking`.
+pub struct SyncVfsAdapter {
+    inner: Arc<dyn Vfs>,
+}
+
+impl SyncVfsAdapter {
+    /// Wraps a shared synchronous VFS implementation.
+    pub fn new(inner: Arc<dyn Vfs>) -> Self {
+        Self { inner }
+    }
+
+    /// Returns the underlying synchronous VFS.
+    pub fn inner(&self) -> &Arc<dyn Vfs> {
+        &self.inner
+    }
+
+    fn run<'a, T, F>(
+        &'a self,
+        fast: bool,
+        ctx: &'a VfsContext,
+        cleanup: bool,
+        op: F,
+    ) -> VfsFuture<'a, T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&dyn Vfs) -> VfsResult<T> + Send + 'static,
+    {
+        if !cleanup && ctx.is_cancelled() {
+            return Box::pin(std::future::ready(Err(VfsError::new(Errno::EIO))));
+        }
+        if fast {
+            return Box::pin(std::future::ready(op(self.inner.as_ref())));
+        }
+        let inner = Arc::clone(&self.inner);
+        let ctx = ctx.clone();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                if !cleanup && ctx.is_cancelled() {
+                    return Err(VfsError::new(Errno::EIO));
+                }
+                op(inner.as_ref())
+            })
+            .await
+            .unwrap_or_else(|_| Err(VfsError::new(Errno::EIO)))
+        })
+    }
+}
+
+impl AsyncVfs for SyncVfsAdapter {
+    fn stat<'a>(&'a self, path: &'a str, ctx: &'a VfsContext) -> VfsFuture<'a, Metadata> {
+        let fast = self.inner.is_fast_path(path);
+        let path = path.to_owned();
+        self.run(fast, ctx, false, move |vfs| vfs.stat(&path))
+    }
+
+    fn readdir<'a>(&'a self, path: &'a str, ctx: &'a VfsContext) -> VfsFuture<'a, Vec<DirEntry>> {
+        let fast = self.inner.is_fast_path(path);
+        let path = path.to_owned();
+        self.run(fast, ctx, false, move |vfs| vfs.readdir(&path))
+    }
+
+    fn mkdir<'a>(&'a self, path: &'a str, ctx: &'a VfsContext) -> VfsFuture<'a, ()> {
+        let fast = self.inner.is_fast_path(path);
+        let path = path.to_owned();
+        self.run(fast, ctx, false, move |vfs| vfs.mkdir(&path))
+    }
+
+    fn rename<'a>(&'a self, from: &'a str, to: &'a str, ctx: &'a VfsContext) -> VfsFuture<'a, ()> {
+        let fast = self.inner.is_fast_path(from) && self.inner.is_fast_path(to);
+        let from = from.to_owned();
+        let to = to.to_owned();
+        self.run(fast, ctx, false, move |vfs| vfs.rename(&from, &to))
+    }
+
+    fn unlink<'a>(&'a self, path: &'a str, ctx: &'a VfsContext) -> VfsFuture<'a, ()> {
+        let fast = self.inner.is_fast_path(path);
+        let path = path.to_owned();
+        self.run(fast, ctx, false, move |vfs| vfs.unlink(&path))
+    }
+
+    fn rmdir<'a>(&'a self, path: &'a str, ctx: &'a VfsContext) -> VfsFuture<'a, ()> {
+        let fast = self.inner.is_fast_path(path);
+        let path = path.to_owned();
+        self.run(fast, ctx, false, move |vfs| vfs.rmdir(&path))
+    }
+
+    fn open<'a>(
+        &'a self,
+        path: &'a str,
+        mode: OpenMode,
+        ctx: &'a VfsContext,
+    ) -> VfsFuture<'a, FileHandle> {
+        let fast = self.inner.is_fast_path(path);
+        let path = path.to_owned();
+        self.run(fast, ctx, false, move |vfs| vfs.open(&path, mode))
+    }
+
+    fn read_at<'a>(
+        &'a self,
+        handle: FileHandle,
+        offset: u64,
+        mut buf: Vec<u8>,
+        ctx: &'a VfsContext,
+    ) -> VfsFuture<'a, (Vec<u8>, usize)> {
+        let fast = self.inner.is_fast_handle(handle);
+        self.run(fast, ctx, false, move |vfs| {
+            let n = vfs.read_at(handle, offset, &mut buf)?;
+            Ok((buf, n))
+        })
+    }
+
+    fn write_at<'a>(
+        &'a self,
+        handle: FileHandle,
+        offset: u64,
+        data: Vec<u8>,
+        ctx: &'a VfsContext,
+    ) -> VfsFuture<'a, usize> {
+        let fast = self.inner.is_fast_handle(handle);
+        self.run(fast, ctx, false, move |vfs| {
+            vfs.write_at(handle, offset, &data)
+        })
+    }
+
+    fn truncate<'a>(
+        &'a self,
+        handle: FileHandle,
+        len: u64,
+        ctx: &'a VfsContext,
+    ) -> VfsFuture<'a, ()> {
+        let fast = self.inner.is_fast_handle(handle);
+        self.run(fast, ctx, false, move |vfs| vfs.truncate(handle, len))
+    }
+
+    fn close<'a>(&'a self, handle: FileHandle, ctx: &'a VfsContext) -> VfsFuture<'a, ()> {
+        let fast = self.inner.is_fast_handle(handle);
+        self.run(fast, ctx, true, move |vfs| vfs.close(handle))
+    }
+
+    fn abort<'a>(&'a self, handle: FileHandle, ctx: &'a VfsContext) -> VfsFuture<'a, ()> {
+        let fast = self.inner.is_fast_handle(handle);
+        self.run(fast, ctx, true, move |vfs| vfs.abort(handle))
+    }
+
+    fn stats<'a>(&'a self, _ctx: &'a VfsContext) -> Option<VfsFuture<'a, VfsStats>> {
+        self.inner
+            .stats()
+            .map(|result| Box::pin(std::future::ready(result)) as VfsFuture<'a, VfsStats>)
     }
 }
 

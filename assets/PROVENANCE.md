@@ -26,7 +26,7 @@ network, process, or environment capability; time comes from one explicit import
 - QuickJS stack limit: 786,432 bytes (`768 KiB`), leaving headroom inside the linked 1 MiB C stack
 - QuickJS sources linked: `quickjs.c`, `dtoa.c`, `libregexp.c`, `libunicode.c`
 - Tinysandbox shim: `src/js/quickjs_shim.c`
-- Artifact: 641,503 bytes, SHA-256 `887ea1e9369c5b1957252c06919a3b9aa9674a94701c0420b0ae67034980af60`
+- Artifact: 647,334 bytes, SHA-256 `7fedc06d7ed199f162acf5d264cf76fd24fa47067afa586a9ac250c6e91d22b5`
 - Initial linear memory: 19 WebAssembly pages, 1,245,184 bytes (1.1875 MiB)
 
 Inspect the artifact without installing `wasm-tools` or another package:
@@ -89,6 +89,6 @@ event loop itself, so a host only has to wait. When `tinysandbox_run`,
 due, or `-1` when only outstanding host calls can resume the guest. The host
 waits for whichever comes first: a host call settles, which it delivers with
 `tinysandbox_resolve`, or the delay passes, after which it calls
-`tinysandbox_wake`. Wasmtime, which answers every host call inline, sleeps the
-worker thread; the portable host sets a timer on its event loop. Two rebuilds on
-Linux x86_64 produced the current SHA-256 above byte for byte.
+`tinysandbox_wake`. Both Wasmtime and the portable host now wait concurrently
+for deferred host calls (`global`, `fetch`, `fs.promises`) and guest timers.
+Two rebuilds on Linux x86_64 produced the current SHA-256 above byte for byte.

@@ -334,7 +334,7 @@ test('Node e2e pipeline can cat into the sandboxed js command', async () => {
 })
 
 test('JS globals round-trip JSON values through Node handlers', async () => {
-  // Bound globals synchronously call the async Node host callback.
+  // Bound globals return promises backed by the async Node host callback.
   const sandbox = new Sandbox({
     globals: {
       inspect: async (args) => {
@@ -787,3 +787,106 @@ test('failed whole-file writes abort a custom VFS instead of closing it', async 
   assert.equal(aborted, 1);
   assert.equal(closed, 0);
 });
+
+test('mounts option does not clobber cwd or PWD and reserved commands throw InvalidArg', async () => {
+  const sandbox = new Sandbox({
+    mounts: { input: { type: 'memory' } },
+    cwd: '/input',
+  });
+  const res = await sandbox.exec('pwd && echo $PWD');
+  assert.equal(res.exitCode, 0, res.stderr);
+  assert.equal(res.stdout, '/input\n/input\n');
+
+  for (const name of ['cd', 'export', 'unset']) {
+    assert.throws(
+      () => new Sandbox({ commands: { [name]: () => ({ exitCode: 0 }) } }),
+      /reserved shell builtin/
+    );
+  }
+});
+
+test('custom async JsVfs handles concurrent calls in parallel and cancels on timeout', async () => {
+  const vfs = createMemoryVfs();
+  let inFlight = 0;
+  let maxInFlight = 0;
+  let releaseBoth;
+  const bothEntered = new Promise((resolve) => {
+    releaseBoth = resolve;
+  });
+  const baseStat = vfs.stat.bind(vfs);
+  vfs.stat = async (request) => {
+    inFlight++;
+    maxInFlight = Math.max(maxInFlight, inFlight);
+    if (inFlight >= 2) releaseBoth();
+    await bothEntered;
+    inFlight--;
+    return baseStat(request);
+  };
+
+  const sandbox = new Sandbox({ mounts: { disk: { type: 'custom', vfs } } });
+  const [a, b] = await Promise.all([
+    sandbox.fs.stat('/disk'),
+    sandbox.fs.stat('/disk'),
+  ]);
+  assert.equal(a.fileType, 'directory');
+  assert.equal(b.fileType, 'directory');
+  assert.equal(maxInFlight, 2, 'concurrent JsVfs calls must execute concurrently without runtime serialization');
+
+  const slowVfs = createMemoryVfs();
+  slowVfs.stat = () => new Promise(() => {});
+  const timeoutSandbox = new Sandbox({
+    mounts: { disk: { type: 'custom', vfs: slowVfs } },
+    limits: { wallTimeMs: 60 },
+  });
+  const res = await timeoutSandbox.exec('stat /disk/missing');
+  assert.equal(res.exitCode, 124);
+});
+
+test('callbackContext signal is lazy for callbacks that skip it and aborts when retained or timed out', async () => {
+  let retainedGlobalCtx = null
+  let retainedCmdCall = null
+  let globalSignalDescriptor = null
+  let cmdSignalDescriptor = null
+
+  const sandbox = new Sandbox({
+    globals: {
+      fast: (x) => x + 1,
+      inspectCtx: (x, ctx) => {
+        globalSignalDescriptor = Object.getOwnPropertyDescriptor(ctx, 'signal')
+        retainedGlobalCtx = ctx
+        assert.equal(ctx.isCancelled(), false)
+        assert.equal(typeof ctx.remainingTimeMs(), 'number')
+        return { x, ok: true }
+      }
+    },
+    commands: {
+      fastcmd: (call) => {
+        cmdSignalDescriptor = Object.getOwnPropertyDescriptor(call, 'signal')
+        retainedCmdCall = call
+        return { stdout: `args:${call.args.join(',')}\n` }
+      }
+    }
+  })
+
+  const fastRes = await sandbox.exec(
+    "js -e 'let sum = 0; for (let i = 0; i < 100; i++) sum += await fast(i); console.log(sum)'"
+  )
+  assert.equal(fastRes.exitCode, 0, fastRes.stderr)
+  assert.equal(fastRes.stdout, '5050\n')
+
+  const inspectRes = await sandbox.exec(
+    "js -e 'console.log(JSON.stringify(await inspectCtx(42)))'"
+  )
+  assert.equal(inspectRes.exitCode, 0, inspectRes.stderr)
+  assert.deepEqual(JSON.parse(inspectRes.stdout), { x: 42, ok: true })
+  assert.equal(typeof globalSignalDescriptor?.get, 'function', 'global context.signal should be a lazy getter')
+  assert.equal(retainedGlobalCtx.signal instanceof AbortSignal, true)
+  assert.equal(retainedGlobalCtx.signal.aborted, true, 'signal read after settlement is already aborted')
+
+  const cmdRes = await sandbox.exec('fastcmd a b')
+  assert.equal(cmdRes.exitCode, 0, cmdRes.stderr)
+  assert.equal(cmdRes.stdout, 'args:a,b\n')
+  assert.equal(typeof cmdSignalDescriptor?.get, 'function', 'command call.signal should be a lazy getter')
+  assert.equal(retainedCmdCall.signal instanceof AbortSignal, true)
+  assert.equal(retainedCmdCall.signal.aborted, true, 'command signal read after settlement is already aborted')
+})

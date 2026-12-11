@@ -11,6 +11,7 @@ pub(crate) struct ExecutionControl {
     deadline: Instant,
     cancellation: Arc<CancellationState>,
     open_files: AtomicUsize,
+    peak_wasm_memory_bytes: AtomicUsize,
     registries: Mutex<Vec<Weak<HandleRegistry>>>,
     pub(crate) limits: Limits,
 }
@@ -22,6 +23,7 @@ impl ExecutionControl {
                 .unwrap_or_else(Instant::now),
             cancellation: Arc::new(CancellationState::default()),
             open_files: AtomicUsize::new(0),
+            peak_wasm_memory_bytes: AtomicUsize::new(0),
             registries: Mutex::new(Vec::new()),
             limits,
         })
@@ -71,6 +73,14 @@ impl ExecutionControl {
     }
     pub(crate) fn release_file(&self) {
         self.open_files.fetch_sub(1, Ordering::AcqRel);
+    }
+    pub(crate) fn record_peak_wasm_memory(&self, bytes: usize) {
+        self.peak_wasm_memory_bytes
+            .fetch_max(bytes, Ordering::Relaxed);
+    }
+    pub(crate) fn peak_wasm_memory(&self) -> Option<usize> {
+        let bytes = self.peak_wasm_memory_bytes.load(Ordering::Relaxed);
+        (bytes > 0).then_some(bytes)
     }
 }
 /// Cancels retained command capabilities when exec completes or its future is dropped.
@@ -123,8 +133,15 @@ impl std::fmt::Debug for HostContext {
             .finish()
     }
 }
+impl Default for HostContext {
+    fn default() -> Self {
+        Self::unscoped()
+    }
+}
+
 impl HostContext {
-    pub(crate) fn unscoped() -> Self {
+    /// Returns a context with no deadline and no enclosing execution.
+    pub fn unscoped() -> Self {
         Self {
             cancellation: Arc::new(CancellationState::default()),
             parent: None,

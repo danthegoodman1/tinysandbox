@@ -970,3 +970,222 @@ impl Vfs for SleepingVfs {
         Some(self.inner.stats())
     }
 }
+
+#[tokio::test]
+async fn builtins_support_end_of_options_marker_for_dash_operands() {
+    let sandbox = Sandbox::builder().build();
+
+    assert_eq!(sandbox.exec("mkdir -- -dir").await.exit_code, 0);
+    assert_eq!(sandbox.exec("touch -- -file").await.exit_code, 0);
+    assert_eq!(sandbox.exec("ls -- -file").await.stdout, "-file\n");
+    assert_eq!(sandbox.exec("stat -- -file").await.exit_code, 0);
+
+    sandbox
+        .fs()
+        .write_file("/workspace/-file", b"-alpha\n-beta\n-alpha\n", false)
+        .await
+        .expect("write -file");
+
+    assert_eq!(
+        sandbox.exec("cat -- -file").await.stdout,
+        "-alpha\n-beta\n-alpha\n"
+    );
+    assert_eq!(sandbox.exec("grep -- -beta -file").await.stdout, "-beta\n");
+    assert_eq!(
+        sandbox.exec("sort -- -file").await.stdout,
+        "-alpha\n-alpha\n-beta\n"
+    );
+    assert_eq!(
+        sandbox.exec("sort -- -file | uniq --").await.stdout,
+        "-alpha\n-beta\n"
+    );
+    assert_eq!(
+        sandbox.exec("uniq -- -file").await.stdout,
+        "-alpha\n-beta\n-alpha\n"
+    );
+    assert_eq!(
+        sandbox.exec("wc -l -- -file").await.stdout.trim(),
+        "3 -file"
+    );
+    assert_eq!(sandbox.exec("head -n 1 -- -file").await.stdout, "-alpha\n");
+    assert_eq!(sandbox.exec("tail -n 1 -- -file").await.stdout, "-alpha\n");
+    assert_eq!(
+        sandbox.exec("sed -- 's/-alpha/ok/' -file").await.stdout,
+        "ok\n-beta\nok\n"
+    );
+    assert_eq!(sandbox.exec("pwd --").await.stdout, "/workspace\n");
+
+    assert_eq!(sandbox.exec("cp -- -file -copy").await.exit_code, 0);
+    assert_eq!(sandbox.exec("mv -- -copy -moved").await.exit_code, 0);
+    assert_eq!(
+        sandbox.exec("cat -- -moved").await.stdout,
+        "-alpha\n-beta\n-alpha\n"
+    );
+    assert_eq!(sandbox.exec("rm -- -file -moved").await.exit_code, 0);
+    assert_eq!(sandbox.exec("rm -r -- -dir").await.exit_code, 0);
+    assert_eq!(sandbox.exec("ls").await.stdout, "");
+
+    // Long options before `--` fail cleanly with the full option name.
+    let bad = sandbox.exec("cat --unknown").await;
+    assert_eq!(bad.exit_code, 1);
+    assert!(bad.stderr.contains("unsupported option '--unknown'"));
+}
+
+#[tokio::test]
+async fn head_and_tail_continue_after_missing_files_matching_gnu() {
+    let sandbox = Sandbox::builder().build();
+    sandbox
+        .fs()
+        .write_file("/workspace/a", b"a1\na2\n", false)
+        .await
+        .expect("write a");
+    sandbox
+        .fs()
+        .write_file("/workspace/b", b"b1\nb2\n", false)
+        .await
+        .expect("write b");
+
+    // Missing first file: no spurious blank line before first printed header.
+    let head_first_missing = sandbox
+        .exec("head -n 1 /workspace/missing /workspace/a")
+        .await;
+    assert_eq!(head_first_missing.exit_code, 1);
+    assert_eq!(head_first_missing.stdout, "==> /workspace/a <==\na1\n");
+    assert!(head_first_missing.stderr.contains("/workspace/missing"));
+
+    let tail_first_missing = sandbox
+        .exec("tail -n 1 /workspace/missing /workspace/a")
+        .await;
+    assert_eq!(tail_first_missing.exit_code, 1);
+    assert_eq!(tail_first_missing.stdout, "==> /workspace/a <==\na2\n");
+    assert!(tail_first_missing.stderr.contains("/workspace/missing"));
+
+    // Missing middle file: separator appears between printed files.
+    let head_middle_missing = sandbox
+        .exec("head -n 1 /workspace/a /workspace/missing /workspace/b")
+        .await;
+    assert_eq!(head_middle_missing.exit_code, 1);
+    assert_eq!(
+        head_middle_missing.stdout,
+        "==> /workspace/a <==\na1\n\n==> /workspace/b <==\nb1\n"
+    );
+    assert!(head_middle_missing.stderr.contains("/workspace/missing"));
+
+    let tail_middle_missing = sandbox
+        .exec("tail -n 1 /workspace/a /workspace/missing /workspace/b")
+        .await;
+    assert_eq!(tail_middle_missing.exit_code, 1);
+    assert_eq!(
+        tail_middle_missing.stdout,
+        "==> /workspace/a <==\na2\n\n==> /workspace/b <==\nb2\n"
+    );
+    assert!(tail_middle_missing.stderr.contains("/workspace/missing"));
+}
+
+#[tokio::test]
+async fn grep_uniq_and_sort_numeric_match_gnu_edge_cases() {
+    let sandbox = Sandbox::builder().build();
+
+    // CRLF preservation in grep and uniq matches GNU byte-for-byte.
+    sandbox
+        .fs()
+        .write_file("/workspace/crlf", b"foo\r\nfoo\nbar\r\n", false)
+        .await
+        .expect("write crlf");
+    let grep_match = sandbox.exec("grep foo /workspace/crlf").await;
+    assert_eq!(grep_match.exit_code, 0);
+    assert_eq!(grep_match.stdout, "foo\r\nfoo\n");
+
+    let grep_anchor = sandbox.exec("grep '^bar$' /workspace/crlf").await;
+    assert_eq!(grep_anchor.exit_code, 1, "CR before LF is part of the line");
+    assert_eq!(grep_anchor.stdout, "");
+
+    let uniq_crlf = sandbox.exec("uniq -c /workspace/crlf").await;
+    assert_eq!(uniq_crlf.exit_code, 0);
+    assert_eq!(
+        uniq_crlf.stdout,
+        "      1 foo\r\n      1 foo\n      1 bar\r\n"
+    );
+
+    // Leading-dot decimals and signs in sort -n match LC_ALL=C GNU sort -n.
+    sandbox
+        .fs()
+        .write_file("/workspace/nums", b"1\n.5\n0\n-0\n+2\n-.5\n-1\n.\n", false)
+        .await
+        .expect("write nums");
+    let sorted = sandbox.exec("sort -n /workspace/nums").await;
+    assert_eq!(sorted.exit_code, 0);
+    assert_eq!(sorted.stdout, "-1\n-.5\n+2\n-0\n.\n0\n.5\n1\n");
+
+    #[cfg(target_os = "linux")]
+    if std::path::Path::new("/usr/bin/sort").exists() {
+        let mut child = std::process::Command::new("/usr/bin/sort")
+            .arg("-n")
+            .env("LC_ALL", "C")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn GNU sort");
+        use std::io::Write as _;
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(b"1\n.5\n0\n-0\n+2\n-.5\n-1\n.\n")
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success());
+        assert_eq!(sorted.stdout.as_bytes(), output.stdout.as_slice());
+    }
+}
+
+#[tokio::test]
+async fn bin_read_file_and_open_report_consistent_errors() {
+    use tinysandbox::vfs::Errno;
+    // Also registers a custom command named `bin` to catch strip_prefix vs
+    // trim_start_matches("/bin/") bugs on `/bin/bin`.
+    let sandbox = Sandbox::builder()
+        .command("bin", |_| async { CommandResult::success() })
+        .build();
+    let fs = sandbox.fs();
+
+    assert_eq!(
+        fs.read_file("/bin").await.expect_err("read /bin").errno(),
+        Errno::EISDIR
+    );
+    assert_eq!(
+        fs.open("/bin", OpenMode::read_only())
+            .await
+            .expect_err("open /bin")
+            .errno(),
+        Errno::EISDIR
+    );
+
+    for existing in ["/bin/cat", "/bin/bin"] {
+        assert_eq!(
+            fs.read_file(existing).await.expect_err(existing).errno(),
+            Errno::EACCES
+        );
+        assert_eq!(
+            fs.open(existing, OpenMode::read_only())
+                .await
+                .expect_err(existing)
+                .errno(),
+            Errno::EACCES
+        );
+    }
+
+    for missing in ["/bin/missing", "/bin/cat/extra"] {
+        assert_eq!(
+            fs.read_file(missing).await.expect_err(missing).errno(),
+            Errno::ENOENT
+        );
+        assert_eq!(
+            fs.open(missing, OpenMode::read_only())
+                .await
+                .expect_err(missing)
+                .errno(),
+            Errno::ENOENT
+        );
+    }
+}

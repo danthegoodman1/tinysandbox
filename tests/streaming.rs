@@ -448,6 +448,147 @@ async fn wc_word_count_uses_c_locale_ascii_separators() {
     );
 }
 
+#[tokio::test]
+async fn line_oriented_redirects_batch_vfs_writes() {
+    // Line-oriented builtins buffer stdout into 64 KiB chunks so redirecting
+    // thousands of lines to a slow/async VFS produces a handful of chunk writes
+    // instead of one or two writes per line.
+    let vfs = Arc::new(WriteCountingVfs::new());
+    let mut input = String::new();
+    for i in (0..5_000).rev() {
+        input.push_str(&format!("line-{i:05}-payload-value\n"));
+    }
+    write_file(&vfs.inner, "/input.txt", input.as_bytes());
+    let sandbox = Sandbox::builder()
+        .mount_arc("workspace", vfs.clone())
+        .build();
+
+    let expected_bytes = input.len() as u64;
+    for (cmd, out, min_bytes) in [
+        (
+            "sort /workspace/input.txt > /workspace/sorted.txt",
+            "/sorted.txt",
+            expected_bytes,
+        ),
+        (
+            "grep line /workspace/input.txt > /workspace/grepped.txt",
+            "/grepped.txt",
+            expected_bytes,
+        ),
+        (
+            "sed 's/line/item/' /workspace/input.txt > /workspace/sedded.txt",
+            "/sedded.txt",
+            expected_bytes,
+        ),
+        (
+            "uniq /workspace/input.txt > /workspace/uniqed.txt",
+            "/uniqed.txt",
+            expected_bytes,
+        ),
+        (
+            "cat -n /workspace/input.txt > /workspace/numbered.txt",
+            "/numbered.txt",
+            expected_bytes,
+        ),
+        (
+            "head -n 5000 /workspace/input.txt > /workspace/headed.txt",
+            "/headed.txt",
+            expected_bytes,
+        ),
+        (
+            "tail -n +1 /workspace/input.txt > /workspace/tailed.txt",
+            "/tailed.txt",
+            expected_bytes,
+        ),
+    ] {
+        vfs.reset_writes();
+        let result = sandbox.exec(cmd).await;
+        assert_eq!(result.exit_code, 0, "{cmd}: {}", result.stderr);
+        let writes = vfs.writes();
+        assert!(
+            writes > 0 && writes <= 8,
+            "{cmd} should batch writes into ~64 KiB chunks, got {writes} write_at calls"
+        );
+        let stat = vfs.stat(out).expect("redirected output exists");
+        assert!(stat.len >= min_bytes, "{cmd}: len {}", stat.len);
+    }
+}
+
+#[derive(Debug)]
+struct WriteCountingVfs {
+    inner: InMemoryVfs,
+    writes: AtomicU64,
+}
+
+impl WriteCountingVfs {
+    fn new() -> Self {
+        Self {
+            inner: InMemoryVfs::default(),
+            writes: AtomicU64::new(0),
+        }
+    }
+
+    fn writes(&self) -> u64 {
+        self.writes.load(Ordering::Relaxed)
+    }
+
+    fn reset_writes(&self) {
+        self.writes.store(0, Ordering::Relaxed);
+    }
+}
+
+impl Vfs for WriteCountingVfs {
+    fn stat(&self, path: &str) -> VfsResult<Metadata> {
+        self.inner.stat(path)
+    }
+
+    fn readdir(&self, path: &str) -> VfsResult<Vec<DirEntry>> {
+        self.inner.readdir(path)
+    }
+
+    fn mkdir(&self, path: &str) -> VfsResult<()> {
+        self.inner.mkdir(path)
+    }
+
+    fn rename(&self, from: &str, to: &str) -> VfsResult<()> {
+        self.inner.rename(from, to)
+    }
+
+    fn unlink(&self, path: &str) -> VfsResult<()> {
+        self.inner.unlink(path)
+    }
+
+    fn rmdir(&self, path: &str) -> VfsResult<()> {
+        self.inner.rmdir(path)
+    }
+
+    fn open(&self, path: &str, mode: OpenMode) -> VfsResult<FileHandle> {
+        self.inner.open(path, mode)
+    }
+
+    fn read_at(&self, handle: FileHandle, offset: u64, buf: &mut [u8]) -> VfsResult<usize> {
+        self.inner.read_at(handle, offset, buf)
+    }
+
+    fn write_at(&self, handle: FileHandle, offset: u64, data: &[u8]) -> VfsResult<usize> {
+        self.writes.fetch_add(1, Ordering::Relaxed);
+        self.inner.write_at(handle, offset, data)
+    }
+
+    fn truncate(&self, handle: FileHandle, len: u64) -> VfsResult<()> {
+        self.inner.truncate(handle, len)
+    }
+
+    fn close(&self, handle: FileHandle) -> VfsResult<()> {
+        self.inner.close(handle)
+    }
+
+    fn is_fast(&self) -> bool {
+        // Deliberately slow to also exercise the async RedirectWriter path.
+        false
+    }
+}
+
 fn write_file(vfs: &dyn Vfs, path: &str, data: &[u8]) {
     let handle = vfs
         .open(path, OpenMode::write_only().create_new())

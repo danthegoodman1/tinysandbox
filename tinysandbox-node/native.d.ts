@@ -154,7 +154,7 @@ export interface HostCallbackError {
 }
 
 export interface JsGlobalCallbackResponse {
-  value?: any
+  valueJson?: string
   error?: HostCallbackError
 }
 
@@ -185,7 +185,7 @@ export const PROMPT_SHELL: string
 
 export declare function promptGlobals(names: Array<string>): string
 
-export declare function runConformance(factory: (quota: VfsQuotaJs) => Promise<ExternalObject<unknown>>): Promise<unknown>
+export declare function runConformance(factory: (quota: VfsQuotaJs) => Promise<ExternalObject<unknown>>): Promise<ConformanceResult>
 
 export interface SandboxStats {
   commandsRun: number

@@ -19,7 +19,7 @@ const bytes = await readFile(new URL(
 ));
 const engine = await createEngine(bytes);
 
-const result = await engine.runCode("console.log(tools.search({ query: 'hello' }))", {
+const result = await engine.runCode("console.log(await tools.search({ query: 'hello' }))", {
   globals: {
     "tools.search": ({ query }) => ({ query, hits: 1 }),
   },

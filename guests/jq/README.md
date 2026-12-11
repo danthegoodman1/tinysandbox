@@ -53,8 +53,8 @@ byte-for-byte Linux rebuild check.
 The checked-in artifact was built with the pinned Docker image above and
 `rustc 1.97.0 (2d8144b78 2026-07-07)`, LLVM 22.1.6:
 
-- Size: 1,856,826 bytes.
-- SHA-256: `32d500d7885df6d23d727ebb06f753cce026ca506854afa2ed48ab3c7cdd5627`.
+- Size: 1,858,290 bytes.
+- SHA-256: `74253a7135122de3891f20928d884a09f98dcc39250840c483177ec1e774c883`.
 - Initial memory: 135 Wasm pages, or 8,847,360 bytes, including the eight-MiB stack.
 - The Docker build and independent Ubuntu x86_64 CI build produced identical
   bytes. Clean macOS builds also reproduced each other across different checkout,
@@ -82,8 +82,9 @@ status. Its imports belong to module `tinysandbox_jq`:
 Input zero is UTF-8 JSON for the shared `JqRequest` in
 `src/sandbox/jq_protocol.rs`. Inputs one onward are raw source bytes, ordered by
 `request.paths`. `--argjson` values cross the boundary as strings and are parsed
-in the guest; malformed values retain exit code 2. Output uses bounded chunks
-and flushes after each completed value, preserving downstream early exit.
+in the guest; malformed values retain exit code 2. Output uses bounded 64 KiB
+chunks, flushing after the first completed value (preserving immediate pipeline
+and cancellation responsiveness), as chunks fill, and on completion or error.
 
 ## Environment and time
 

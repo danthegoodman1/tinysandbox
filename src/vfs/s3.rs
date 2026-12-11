@@ -2,23 +2,39 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, mpsc};
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use aws_sdk_s3::error::{ProvideErrorMetadata, SdkError};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 use super::path::{MAX_PATH_DEPTH, normalize_path};
-use super::{DirEntry, Errno, FileHandle, FileType, Metadata, OpenMode, Vfs, VfsError, VfsResult};
+use super::{
+    AsyncVfs, DirEntry, Errno, FileHandle, FileType, Metadata, OpenMode, VfsContext, VfsError,
+    VfsFuture, VfsResult,
+};
 
 /// Default ceiling on bytes staged in memory to modify an existing object.
 const DEFAULT_MAX_EDIT_BYTES: u64 = 32 * 1024 * 1024;
 
+/// Default ceiling on bytes written through a single streaming upload handle.
+const DEFAULT_MAX_STREAM_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Default ceiling on keys copied/deleted during a single directory rename.
+const DEFAULT_MAX_DIRECTORY_RENAME_KEYS: usize = 10_000;
+
 /// Bytes a forward-only write buffers before it flushes a multipart part.
 const INITIAL_PART_SIZE: usize = 8 * 1024 * 1024;
+
+/// Upper bound on buffered bytes per multipart part so size doubling cannot
+/// allocate unbounded RAM on long uploads.
+const MAX_PART_SIZE: usize = 64 * 1024 * 1024;
 
 /// Parts uploaded at one size before the next size class doubles it. Keeps a
 /// stream of unknown length inside the 10,000-part upload limit.
 const PARTS_PER_SIZE_CLASS: usize = 1_000;
+
+type OpsFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, RemoteError>> + Send + 'a>>;
 
 /// Write policy and staging limits for [`S3Vfs`].
 ///
@@ -46,10 +62,17 @@ pub struct S3VfsConfig {
     /// the limit. Forward-only writes that replace an object stream through a
     /// multipart upload and ignore this limit.
     pub max_edit_bytes: u64,
+    /// Ceiling on total bytes (including sparse zero-fill gaps) written through
+    /// a forward-only streaming handle. Zero removes the limit.
+    pub max_stream_bytes: u64,
     /// Allows renaming a directory by copying and deleting every key beneath
-    /// it. S3 has no atomic directory rename; see [`S3Vfs::rename`]. When
+    /// it. S3 has no atomic directory rename; see [`AsyncVfs::rename`]. When
     /// false, renaming a directory fails with `EXDEV`.
     pub directory_rename: bool,
+    /// Maximum number of keys a single directory rename will list, copy, and
+    /// delete. Directories exceeding this fail with `EFBIG` before copying any
+    /// object. Zero removes the limit.
+    pub max_directory_rename_keys: usize,
     /// Guards writes with `If-Match` and `If-None-Match` preconditions so a
     /// concurrent replacement fails instead of being silently overwritten.
     ///
@@ -63,7 +86,9 @@ impl Default for S3VfsConfig {
         Self {
             read_only: false,
             max_edit_bytes: DEFAULT_MAX_EDIT_BYTES,
+            max_stream_bytes: DEFAULT_MAX_STREAM_BYTES,
             directory_rename: true,
+            max_directory_rename_keys: DEFAULT_MAX_DIRECTORY_RENAME_KEYS,
             conditional_writes: true,
         }
     }
@@ -133,6 +158,13 @@ impl S3Vfs {
         Self::with_ops(Arc::new(AwsS3Ops { client }), bucket.into(), prefix, config)
     }
 
+    /// Validates bucket and prefix syntax without constructing an S3 client.
+    pub fn validate_bucket_and_prefix(bucket: &str, prefix: Option<&str>) -> VfsResult<()> {
+        validate_bucket(bucket)?;
+        normalize_prefix(prefix.unwrap_or_default())?;
+        Ok(())
+    }
+
     fn with_ops(
         ops: Arc<dyn S3Ops>,
         bucket: String,
@@ -155,11 +187,13 @@ impl S3Vfs {
     }
 
     /// Bytes buffered before the next part uploads. The size class doubles
-    /// every [`PARTS_PER_SIZE_CLASS`] parts so an object of unknown length
-    /// stays inside the 10,000-part upload limit.
+    /// every [`PARTS_PER_SIZE_CLASS`] parts up to [`MAX_PART_SIZE`] so an
+    /// object of unknown length stays inside the 10,000-part upload limit
+    /// without unbounded per-handle RAM.
     fn part_size(&self, uploaded_parts: usize) -> usize {
         self.part_size
             .saturating_mul(1 << (uploaded_parts / PARTS_PER_SIZE_CLASS).min(16))
+            .min(MAX_PART_SIZE.max(self.part_size))
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -167,7 +201,10 @@ impl S3Vfs {
     }
 
     fn components(&self, path: &str) -> VfsResult<Vec<String>> {
-        normalize_path(path)
+        Ok(normalize_path(path)?
+            .into_iter()
+            .map(str::to_owned)
+            .collect())
     }
 
     fn key(&self, components: &[String]) -> String {
@@ -191,46 +228,74 @@ impl S3Vfs {
         Ok(())
     }
 
-    fn validate_parents(&self, components: &[String]) -> VfsResult<()> {
-        for end in 1..components.len() {
-            match self.kind_at(&components[..end])? {
+    /// Validates ancestor directories when the target path itself is absent.
+    ///
+    /// Probes the immediate parent first: because S3 directory membership is
+    /// upward-closed, an existing parent directory proves every ancestor above
+    /// it is also a directory in a single round-trip.
+    async fn validate_parents(&self, components: &[String], ctx: &VfsContext) -> VfsResult<()> {
+        if components.len() <= 1 {
+            return Ok(());
+        }
+        let parent_end = components.len() - 1;
+        match self.kind_at(&components[..parent_end], ctx).await? {
+            Some(Kind::Directory { .. }) => return Ok(()),
+            Some(Kind::File(_)) => return Err(vfs_error(Errno::ENOTDIR)),
+            None => {}
+        }
+        for end in 1..parent_end {
+            match self.kind_at(&components[..end], ctx).await? {
                 Some(Kind::Directory { .. }) => {}
                 Some(Kind::File(_)) => return Err(vfs_error(Errno::ENOTDIR)),
                 None => return Err(vfs_error(Errno::ENOENT)),
             }
         }
-        Ok(())
+        Err(vfs_error(Errno::ENOENT))
     }
 
-    fn kind_at(&self, components: &[String]) -> VfsResult<Option<Kind>> {
+    async fn kind_at(&self, components: &[String], ctx: &VfsContext) -> VfsResult<Option<Kind>> {
         if components.is_empty() {
             return Ok(Some(Kind::Directory { nonempty: false }));
         }
 
-        let listing = self.scan_directory(components, true)?;
+        let head_req = HeadRequest {
+            bucket: self.bucket.clone(),
+            key: self.key(components),
+        };
+        let (listing, head) = join2(self.scan_directory(components, true, ctx), async {
+            run_cancellable_remote(ctx, self.ops.head(head_req)).await
+        })
+        .await;
+        let listing = listing?;
         if listing.exists {
             return Ok(Some(Kind::Directory {
                 nonempty: !listing.entries.is_empty(),
             }));
         }
 
-        match self.ops.head(HeadRequest {
-            bucket: self.bucket.clone(),
-            key: self.key(components),
-        }) {
+        match head {
             Ok(file) => Ok(Some(Kind::File(file))),
             Err(RemoteError::Missing) => Ok(None),
             Err(err) => Err(err.into_vfs()),
         }
     }
 
-    fn list_directory(&self, components: &[String]) -> VfsResult<DirectoryListing> {
-        self.scan_directory(components, false)
+    async fn list_directory(
+        &self,
+        components: &[String],
+        ctx: &VfsContext,
+    ) -> VfsResult<DirectoryListing> {
+        self.scan_directory(components, false, ctx).await
     }
 
     // Classification needs only a marker and one visible child. Share response
     // validation with enumeration, but stop before retaining a full directory.
-    fn scan_directory(&self, components: &[String], probe: bool) -> VfsResult<DirectoryListing> {
+    async fn scan_directory(
+        &self,
+        components: &[String],
+        probe: bool,
+        ctx: &VfsContext,
+    ) -> VfsResult<DirectoryListing> {
         let prefix = self.directory_prefix(components);
         let mut continuation = None;
         let mut seen_tokens = BTreeSet::new();
@@ -238,16 +303,18 @@ impl S3Vfs {
         let mut exists = components.is_empty();
 
         loop {
-            let page = self
-                .ops
-                .list(ListRequest {
+            let page = run_cancellable_remote(
+                ctx,
+                self.ops.list(ListRequest {
                     bucket: self.bucket.clone(),
                     prefix: prefix.clone(),
                     delimiter: "/".to_owned(),
                     continuation: continuation.clone(),
                     max_keys: probe.then_some(2),
-                })
-                .map_err(RemoteError::into_vfs)?;
+                }),
+            )
+            .await
+            .map_err(RemoteError::into_vfs)?;
 
             for object in page.objects {
                 let Some(relative) = object.key.strip_prefix(&prefix) else {
@@ -313,26 +380,32 @@ impl S3Vfs {
     }
 
     /// Lists every key beneath `prefix`, including the prefix marker itself.
-    fn list_recursive(&self, prefix: &str) -> VfsResult<Vec<String>> {
+    async fn list_recursive(&self, prefix: &str, ctx: &VfsContext) -> VfsResult<Vec<String>> {
         let mut continuation = None;
         let mut seen_tokens = BTreeSet::new();
         let mut keys = Vec::new();
+        let max_keys = self.config.max_directory_rename_keys;
 
         loop {
-            let page = self
-                .ops
-                .list(ListRequest {
+            let page = run_cancellable_remote(
+                ctx,
+                self.ops.list(ListRequest {
                     bucket: self.bucket.clone(),
                     prefix: prefix.to_owned(),
                     delimiter: String::new(),
                     continuation: continuation.clone(),
                     max_keys: None,
-                })
-                .map_err(RemoteError::into_vfs)?;
+                }),
+            )
+            .await
+            .map_err(RemoteError::into_vfs)?;
 
             for object in page.objects {
                 if object.key.starts_with(prefix) {
                     keys.push(object.key);
+                    if max_keys != 0 && keys.len() > max_keys {
+                        return Err(vfs_error(Errno::EFBIG));
+                    }
                 }
             }
 
@@ -353,27 +426,30 @@ impl S3Vfs {
 
     /// Recreates a directory marker when a removal leaves the directory with no
     /// keys, so a directory does not disappear along with its last child.
-    fn preserve_directory(&self, components: &[String]) -> VfsResult<()> {
+    async fn preserve_directory(&self, components: &[String], ctx: &VfsContext) -> VfsResult<()> {
         if components.is_empty() {
             return Ok(());
         }
 
         let prefix = self.directory_prefix(components);
-        let page = self
-            .ops
-            .list(ListRequest {
+        let page = run_cancellable_remote(
+            ctx,
+            self.ops.list(ListRequest {
                 bucket: self.bucket.clone(),
                 prefix: prefix.clone(),
                 delimiter: "/".to_owned(),
                 continuation: None,
                 max_keys: Some(1),
-            })
-            .map_err(RemoteError::into_vfs)?;
+            }),
+        )
+        .await
+        .map_err(RemoteError::into_vfs)?;
         if !page.objects.is_empty() || !page.common_prefixes.is_empty() {
             return Ok(());
         }
 
-        self.put_object(prefix, Vec::new(), Precondition::None)
+        self.put_object(prefix, Vec::new(), Precondition::None, ctx)
+            .await
     }
 
     fn precondition(&self, precondition: Precondition) -> Precondition {
@@ -384,16 +460,25 @@ impl S3Vfs {
         }
     }
 
-    fn put_object(&self, key: String, body: Vec<u8>, precondition: Precondition) -> VfsResult<()> {
+    async fn put_object(
+        &self,
+        key: String,
+        body: Vec<u8>,
+        precondition: Precondition,
+        ctx: &VfsContext,
+    ) -> VfsResult<()> {
         let exclusive = precondition == Precondition::Absent;
-        self.ops
-            .put(PutRequest {
+        run_cancellable_remote(
+            ctx,
+            self.ops.put(PutRequest {
                 bucket: self.bucket.clone(),
                 key,
                 body,
                 precondition: self.precondition(precondition),
-            })
-            .map_err(|err| exclusive_error(err, exclusive))
+            }),
+        )
+        .await
+        .map_err(|err| exclusive_error(err, exclusive))
     }
 
     fn check_edit_len(&self, len: u64) -> VfsResult<()> {
@@ -403,24 +488,38 @@ impl S3Vfs {
         Ok(())
     }
 
+    fn check_stream_len(&self, len: u64) -> VfsResult<()> {
+        if self.config.max_stream_bytes != 0 && len > self.config.max_stream_bytes {
+            return Err(vfs_error(Errno::EFBIG));
+        }
+        Ok(())
+    }
+
     /// Downloads a whole object at the revision the handle pinned.
-    fn get_whole(&self, key: &str, file: &RemoteFile) -> VfsResult<Vec<u8>> {
+    async fn get_whole(
+        &self,
+        key: &str,
+        file: &RemoteFile,
+        ctx: &VfsContext,
+    ) -> VfsResult<Vec<u8>> {
         if file.len == 0 {
             return Ok(Vec::new());
         }
         let end = file.len - 1;
         let expected_content_range = format!("bytes 0-{end}/{}", file.len);
-        let response = self
-            .ops
-            .get(GetRequest {
+        let response = run_cancellable_remote(
+            ctx,
+            self.ops.get(GetRequest {
                 bucket: self.bucket.clone(),
                 key: key.to_owned(),
                 range: format!("bytes=0-{end}"),
                 if_match: file.etag.clone(),
                 expected_len: file.len,
                 expected_content_range: expected_content_range.clone(),
-            })
-            .map_err(RemoteError::into_vfs)?;
+            }),
+        )
+        .await
+        .map_err(RemoteError::into_vfs)?;
 
         let expected = usize::try_from(file.len).map_err(|_| vfs_error(Errno::EFBIG))?;
         if response.body.len() != expected
@@ -433,7 +532,7 @@ impl S3Vfs {
         Ok(response.body)
     }
 
-    fn handle_state(&self, handle: FileHandle) -> VfsResult<Arc<Mutex<HandleState>>> {
+    fn handle_state(&self, handle: FileHandle) -> VfsResult<Arc<tokio::sync::Mutex<HandleState>>> {
         self.state()
             .handles
             .get(&handle)
@@ -455,7 +554,7 @@ impl S3Vfs {
             .ok_or(vfs_error(Errno::EIO))?;
         state.handles.insert(
             handle,
-            Arc::new(Mutex::new(HandleState {
+            Arc::new(tokio::sync::Mutex::new(HandleState {
                 key,
                 mode,
                 staging,
@@ -466,12 +565,17 @@ impl S3Vfs {
     }
 
     /// Materializes a staged body, downloading the pinned revision on first use.
-    fn materialize<'a>(&self, key: &str, buffer: &'a mut Buffer) -> VfsResult<&'a mut Vec<u8>> {
+    async fn materialize<'a>(
+        &self,
+        key: &str,
+        buffer: &'a mut Buffer,
+        ctx: &VfsContext,
+    ) -> VfsResult<&'a mut Vec<u8>> {
         if buffer.bytes.is_none() {
             let bytes = match &buffer.source {
                 Some(file) => {
                     self.check_edit_len(file.len)?;
-                    self.get_whole(key, file)?
+                    self.get_whole(key, file, ctx).await?
                 }
                 None => Vec::new(),
             };
@@ -488,7 +592,7 @@ impl S3Vfs {
 
     /// Uploads whole parts from the pending tail, growing the part size so an
     /// object of unknown length stays inside the 10,000-part limit.
-    fn flush_parts(&self, key: &str, stream: &mut Stream) -> VfsResult<()> {
+    async fn flush_parts(&self, key: &str, stream: &mut Stream, ctx: &VfsContext) -> VfsResult<()> {
         loop {
             let uploaded = stream
                 .upload
@@ -502,13 +606,15 @@ impl S3Vfs {
             let upload_id = match &stream.upload {
                 Some(upload) => upload.id.clone(),
                 None => {
-                    let id = self
-                        .ops
-                        .create_upload(CreateUploadRequest {
+                    let id = run_cancellable_remote(
+                        ctx,
+                        self.ops.create_upload(CreateUploadRequest {
                             bucket: self.bucket.clone(),
                             key: key.to_owned(),
-                        })
-                        .map_err(RemoteError::into_vfs)?;
+                        }),
+                    )
+                    .await
+                    .map_err(RemoteError::into_vfs)?;
                     stream.upload = Some(Upload {
                         id: id.clone(),
                         parts: Vec::new(),
@@ -520,16 +626,18 @@ impl S3Vfs {
             let body: Vec<u8> = stream.buffer.drain(..part_size).collect();
             let uploaded_len = u64::try_from(body.len()).map_err(|_| vfs_error(Errno::EIO))?;
             let part_number = i32::try_from(uploaded + 1).map_err(|_| vfs_error(Errno::EFBIG))?;
-            let etag = self
-                .ops
-                .upload_part(UploadPartRequest {
+            let etag = run_cancellable_remote(
+                ctx,
+                self.ops.upload_part(UploadPartRequest {
                     bucket: self.bucket.clone(),
                     key: key.to_owned(),
                     upload_id,
                     part_number,
                     body,
-                })
-                .map_err(RemoteError::into_vfs)?;
+                }),
+            )
+            .await
+            .map_err(RemoteError::into_vfs)?;
 
             let upload = stream.upload.as_mut().ok_or(vfs_error(Errno::EIO))?;
             upload.parts.push(UploadedPart { part_number, etag });
@@ -542,7 +650,14 @@ impl S3Vfs {
 
     /// Extends a stream with zeros up to `target`, flushing as it goes so a
     /// sparse write never allocates the whole gap.
-    fn fill_gap(&self, key: &str, stream: &mut Stream, target: u64) -> VfsResult<()> {
+    async fn fill_gap(
+        &self,
+        key: &str,
+        stream: &mut Stream,
+        target: u64,
+        ctx: &VfsContext,
+    ) -> VfsResult<()> {
+        self.check_stream_len(target)?;
         loop {
             let end = stream.end()?;
             if end >= target {
@@ -558,21 +673,24 @@ impl S3Vfs {
                 .max(1);
             let gap = usize::try_from(target - end).unwrap_or(usize::MAX);
             stream.buffer.resize(stream.buffer.len() + room.min(gap), 0);
-            self.flush_parts(key, stream)?;
+            self.flush_parts(key, stream, ctx).await?;
         }
     }
 
-    fn abort_upload(&self, key: &str, upload: &Upload) {
-        let _ = self.ops.abort_upload(AbortUploadRequest {
-            bucket: self.bucket.clone(),
-            key: key.to_owned(),
-            upload_id: upload.id.clone(),
-        });
+    async fn abort_upload(&self, key: &str, upload: &Upload) {
+        let _ = self
+            .ops
+            .abort_upload(AbortUploadRequest {
+                bucket: self.bucket.clone(),
+                key: key.to_owned(),
+                upload_id: upload.id.clone(),
+            })
+            .await;
     }
 
     /// Lands a staged handle in S3. Aborts any multipart upload on failure so a
     /// failed write leaves no billable parts behind.
-    fn commit(&self, state: &mut HandleState) -> VfsResult<()> {
+    async fn commit(&self, state: &mut HandleState, ctx: &VfsContext) -> VfsResult<()> {
         match &mut state.staging {
             Staging::Failed(err) => Err(*err),
             Staging::Remote(_) => Ok(()),
@@ -581,82 +699,112 @@ impl S3Vfs {
                     return Ok(());
                 }
                 let bytes = buffer.bytes.take().unwrap_or_default();
-                self.put_object(state.key.clone(), bytes, buffer.precondition.clone())
+                self.put_object(state.key.clone(), bytes, buffer.precondition.clone(), ctx)
+                    .await
             }
             Staging::Stream(stream) => {
-                let result = self.finish_stream(&state.key, stream);
+                let result = self.finish_stream(&state.key, stream, ctx).await;
                 if result.is_err()
                     && let Some(upload) = &stream.upload
                 {
-                    self.abort_upload(&state.key, upload);
+                    self.abort_upload(&state.key, upload).await;
                 }
                 result
             }
         }
     }
 
-    fn finish_stream(&self, key: &str, stream: &mut Stream) -> VfsResult<()> {
+    async fn finish_stream(
+        &self,
+        key: &str,
+        stream: &mut Stream,
+        ctx: &VfsContext,
+    ) -> VfsResult<()> {
         let Some(upload) = &stream.upload else {
             let body = std::mem::take(&mut stream.buffer);
-            return self.put_object(key.to_owned(), body, stream.precondition.clone());
+            return self
+                .put_object(key.to_owned(), body, stream.precondition.clone(), ctx)
+                .await;
         };
 
         let mut parts = upload.parts.clone();
         if !stream.buffer.is_empty() || parts.is_empty() {
             let part_number =
                 i32::try_from(parts.len() + 1).map_err(|_| vfs_error(Errno::EFBIG))?;
-            let etag = self
-                .ops
-                .upload_part(UploadPartRequest {
+            let etag = run_cancellable_remote(
+                ctx,
+                self.ops.upload_part(UploadPartRequest {
                     bucket: self.bucket.clone(),
                     key: key.to_owned(),
                     upload_id: upload.id.clone(),
                     part_number,
                     body: std::mem::take(&mut stream.buffer),
-                })
-                .map_err(RemoteError::into_vfs)?;
+                }),
+            )
+            .await
+            .map_err(RemoteError::into_vfs)?;
             parts.push(UploadedPart { part_number, etag });
         }
 
         let exclusive = stream.precondition == Precondition::Absent;
-        self.ops
-            .complete_upload(CompleteUploadRequest {
+        run_cancellable_remote(
+            ctx,
+            self.ops.complete_upload(CompleteUploadRequest {
                 bucket: self.bucket.clone(),
                 key: key.to_owned(),
                 upload_id: upload.id.clone(),
                 parts,
                 precondition: self.precondition(stream.precondition.clone()),
-            })
-            .map_err(|err| exclusive_error(err, exclusive))
+            }),
+        )
+        .await
+        .map_err(|err| exclusive_error(err, exclusive))
     }
 
-    fn rename_file(&self, from: &[String], to: &[String], file: &RemoteFile) -> VfsResult<()> {
+    async fn rename_file(
+        &self,
+        from: &[String],
+        to: &[String],
+        file: &RemoteFile,
+        ctx: &VfsContext,
+    ) -> VfsResult<()> {
         let from_key = self.key(from);
         let to_key = self.key(to);
-        self.ops
-            .copy(CopyRequest {
+        run_cancellable_remote(
+            ctx,
+            self.ops.copy(CopyRequest {
                 bucket: self.bucket.clone(),
                 source_key: from_key.clone(),
                 key: to_key,
                 source_if_match: self.precondition(Precondition::Match(file.etag.clone())),
-            })
-            .map_err(RemoteError::into_vfs)?;
-        self.ops
-            .delete(DeleteRequest {
+            }),
+        )
+        .await
+        .map_err(RemoteError::into_vfs)?;
+        run_cancellable_remote(
+            ctx,
+            self.ops.delete(DeleteRequest {
                 bucket: self.bucket.clone(),
                 key: from_key,
                 precondition: self.precondition(Precondition::Match(file.etag.clone())),
-            })
-            .map_err(RemoteError::into_vfs)
+            }),
+        )
+        .await
+        .map_err(RemoteError::into_vfs)
     }
 
     /// Renames a directory by copying every key beneath it and then deleting
     /// the originals. S3 has no atomic directory rename, so a failure part way
     /// through leaves keys under both prefixes.
-    fn rename_directory(&self, from: &[String], to: &[String]) -> VfsResult<()> {
+    async fn rename_directory(
+        &self,
+        from: &[String],
+        to: &[String],
+        ctx: &VfsContext,
+    ) -> VfsResult<()> {
         let from_prefix = self.directory_prefix(from);
         let to_prefix = self.directory_prefix(to);
-        let keys = self.list_recursive(&from_prefix)?;
+        let keys = self.list_recursive(&from_prefix, ctx).await?;
         // Check every destination before the first copy/delete, including keys
         // that appeared after the initial directory probe.
         for key in &keys {
@@ -673,24 +821,30 @@ impl S3Vfs {
             let Some(suffix) = key.strip_prefix(&from_prefix) else {
                 continue;
             };
-            self.ops
-                .copy(CopyRequest {
+            run_cancellable_remote(
+                ctx,
+                self.ops.copy(CopyRequest {
                     bucket: self.bucket.clone(),
                     source_key: key.clone(),
                     key: format!("{to_prefix}{suffix}"),
                     source_if_match: Precondition::None,
-                })
-                .map_err(RemoteError::into_vfs)?;
+                }),
+            )
+            .await
+            .map_err(RemoteError::into_vfs)?;
         }
 
         for key in keys {
-            self.ops
-                .delete(DeleteRequest {
+            run_cancellable_remote(
+                ctx,
+                self.ops.delete(DeleteRequest {
                     bucket: self.bucket.clone(),
                     key,
                     precondition: Precondition::None,
-                })
-                .map_err(RemoteError::into_vfs)?;
+                }),
+            )
+            .await
+            .map_err(RemoteError::into_vfs)?;
         }
         Ok(())
     }
@@ -699,66 +853,98 @@ impl S3Vfs {
 impl Drop for S3Vfs {
     fn drop(&mut self) {
         let handles = std::mem::take(&mut self.state().handles);
+        if handles.is_empty() {
+            return;
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
         for handle in handles.into_values() {
-            let state = handle.lock().unwrap_or_else(PoisonError::into_inner);
+            let Ok(state) = handle.try_lock() else {
+                continue;
+            };
             if let Staging::Stream(stream) = &state.staging
                 && let Some(upload) = &stream.upload
             {
-                self.abort_upload(&state.key, upload);
+                let ops = Arc::clone(&self.ops);
+                let req = AbortUploadRequest {
+                    bucket: self.bucket.clone(),
+                    key: state.key.clone(),
+                    upload_id: upload.id.clone(),
+                };
+                runtime.spawn(async move {
+                    let _ = ops.abort_upload(req).await;
+                });
             }
         }
     }
 }
 
-impl Vfs for S3Vfs {
-    fn stat(&self, path: &str) -> VfsResult<Metadata> {
-        let components = self.components(path)?;
-        self.validate_parents(&components)?;
-        match self.kind_at(&components)? {
-            Some(Kind::Directory { .. }) => Ok(Metadata {
-                file_type: FileType::Directory,
-                len: 0,
-            }),
-            Some(Kind::File(file)) => Ok(Metadata {
-                file_type: FileType::File,
-                len: file.len,
-            }),
-            None => Err(vfs_error(Errno::ENOENT)),
-        }
+impl AsyncVfs for S3Vfs {
+    fn stat<'a>(&'a self, path: &'a str, ctx: &'a VfsContext) -> VfsFuture<'a, Metadata> {
+        Box::pin(async move {
+            let components = self.components(path)?;
+            if let Some(kind) = self.kind_at(&components, ctx).await? {
+                return Ok(match kind {
+                    Kind::Directory { .. } => Metadata {
+                        file_type: FileType::Directory,
+                        len: 0,
+                    },
+                    Kind::File(file) => Metadata {
+                        file_type: FileType::File,
+                        len: file.len,
+                    },
+                });
+            }
+            self.validate_parents(&components, ctx).await?;
+            Err(vfs_error(Errno::ENOENT))
+        })
     }
 
-    fn readdir(&self, path: &str) -> VfsResult<Vec<DirEntry>> {
-        let components = self.components(path)?;
-        self.validate_parents(&components)?;
-        let listing = self.list_directory(&components)?;
-        if listing.exists {
-            return Ok(listing.entries);
-        }
-        match self.ops.head(HeadRequest {
-            bucket: self.bucket.clone(),
-            key: self.key(&components),
-        }) {
-            Ok(_) => Err(vfs_error(Errno::ENOTDIR)),
-            Err(RemoteError::Missing) => Err(vfs_error(Errno::ENOENT)),
-            Err(err) => Err(err.into_vfs()),
-        }
+    fn readdir<'a>(&'a self, path: &'a str, ctx: &'a VfsContext) -> VfsFuture<'a, Vec<DirEntry>> {
+        Box::pin(async move {
+            let components = self.components(path)?;
+            let listing = self.list_directory(&components, ctx).await?;
+            if listing.exists {
+                return Ok(listing.entries);
+            }
+            match run_cancellable_remote(
+                ctx,
+                self.ops.head(HeadRequest {
+                    bucket: self.bucket.clone(),
+                    key: self.key(&components),
+                }),
+            )
+            .await
+            {
+                Ok(_) => return Err(vfs_error(Errno::ENOTDIR)),
+                Err(RemoteError::Missing) => {}
+                Err(err) => return Err(err.into_vfs()),
+            }
+            self.validate_parents(&components, ctx).await?;
+            Err(vfs_error(Errno::ENOENT))
+        })
     }
 
-    fn mkdir(&self, path: &str) -> VfsResult<()> {
-        let components = self.components(path)?;
-        self.require_writable()?;
-        if components.is_empty() {
-            return Err(vfs_error(Errno::EEXIST));
-        }
-        self.validate_parents(&components)?;
-        if self.kind_at(&components)?.is_some() {
-            return Err(vfs_error(Errno::EEXIST));
-        }
-        self.put_object(
-            self.directory_prefix(&components),
-            Vec::new(),
-            Precondition::Absent,
-        )
+    fn mkdir<'a>(&'a self, path: &'a str, ctx: &'a VfsContext) -> VfsFuture<'a, ()> {
+        Box::pin(async move {
+            let components = self.components(path)?;
+            self.require_writable()?;
+            if components.is_empty() {
+                return Err(vfs_error(Errno::EEXIST));
+            }
+            if self.kind_at(&components, ctx).await?.is_some() {
+                return Err(vfs_error(Errno::EEXIST));
+            }
+            self.validate_parents(&components, ctx).await?;
+            self.put_object(
+                self.directory_prefix(&components),
+                Vec::new(),
+                Precondition::Absent,
+                ctx,
+            )
+            .await
+        })
     }
 
     /// Renames a file or directory.
@@ -768,247 +954,327 @@ impl Vfs for S3Vfs {
     /// atomic nor cheap: it costs two requests per key, and an interrupted
     /// rename leaves keys under both prefixes. Set
     /// [`S3VfsConfig::directory_rename`] to false to reject it with `EXDEV`.
-    fn rename(&self, from: &str, to: &str) -> VfsResult<()> {
-        let from_components = self.components(from)?;
-        let to_components = self.components(to)?;
-        self.require_writable()?;
-        if from_components.is_empty() || to_components.is_empty() {
-            return Err(vfs_error(Errno::EINVAL));
-        }
-
-        self.validate_parents(&from_components)?;
-        let source = self
-            .kind_at(&from_components)?
-            .ok_or(vfs_error(Errno::ENOENT))?;
-        if from_components == to_components {
-            return Ok(());
-        }
-
-        if matches!(source, Kind::Directory { .. }) && to_components.starts_with(&from_components) {
-            return Err(vfs_error(Errno::EINVAL));
-        }
-
-        self.validate_parents(&to_components)?;
-        match (&source, self.kind_at(&to_components)?) {
-            (Kind::File(_), Some(Kind::Directory { .. })) => return Err(vfs_error(Errno::EISDIR)),
-            (Kind::Directory { .. }, Some(Kind::File(_))) => return Err(vfs_error(Errno::ENOTDIR)),
-            (Kind::Directory { .. }, Some(Kind::Directory { nonempty: true })) => {
-                return Err(vfs_error(Errno::ENOTEMPTY));
-            }
-            _ => {}
-        }
-
-        match &source {
-            Kind::File(file) => self.rename_file(&from_components, &to_components, file)?,
-            Kind::Directory { .. } => {
-                if !self.config.directory_rename {
-                    return Err(vfs_error(Errno::EXDEV));
-                }
-                self.rename_directory(&from_components, &to_components)?;
-            }
-        }
-
-        self.preserve_directory(&from_components[..from_components.len() - 1])
-    }
-
-    fn unlink(&self, path: &str) -> VfsResult<()> {
-        let components = self.components(path)?;
-        self.require_writable()?;
-        if components.is_empty() {
-            return Err(vfs_error(Errno::EISDIR));
-        }
-        self.validate_parents(&components)?;
-        let file = match self.kind_at(&components)? {
-            Some(Kind::Directory { .. }) => return Err(vfs_error(Errno::EISDIR)),
-            Some(Kind::File(file)) => file,
-            None => return Err(vfs_error(Errno::ENOENT)),
-        };
-
-        self.ops
-            .delete(DeleteRequest {
-                bucket: self.bucket.clone(),
-                key: self.key(&components),
-                precondition: self.precondition(Precondition::Match(file.etag)),
-            })
-            .map_err(RemoteError::into_vfs)?;
-        self.preserve_directory(&components[..components.len() - 1])
-    }
-
-    fn rmdir(&self, path: &str) -> VfsResult<()> {
-        let components = self.components(path)?;
-        self.require_writable()?;
-        if components.is_empty() {
-            return Err(vfs_error(Errno::EBUSY));
-        }
-        self.validate_parents(&components)?;
-        match self.kind_at(&components)? {
-            Some(Kind::File(_)) => return Err(vfs_error(Errno::ENOTDIR)),
-            Some(Kind::Directory { nonempty: true }) => {
-                return Err(vfs_error(Errno::ENOTEMPTY));
-            }
-            Some(Kind::Directory { .. }) => {}
-            None => return Err(vfs_error(Errno::ENOENT)),
-        }
-
-        match self.ops.delete(DeleteRequest {
-            bucket: self.bucket.clone(),
-            key: self.directory_prefix(&components),
-            precondition: Precondition::None,
-        }) {
-            Ok(()) | Err(RemoteError::Missing) => {}
-            Err(err) => return Err(err.into_vfs()),
-        }
-        self.preserve_directory(&components[..components.len() - 1])
-    }
-
-    fn open(&self, path: &str, mode: OpenMode) -> VfsResult<FileHandle> {
-        mode.validate()?;
-        let components = self.components(path)?;
-        if mode.write || mode.create {
-            // Refused before any request so a read-only mount costs nothing.
-            // A creating mode mutates the bucket even without write access.
+    fn rename<'a>(&'a self, from: &'a str, to: &'a str, ctx: &'a VfsContext) -> VfsFuture<'a, ()> {
+        Box::pin(async move {
+            let from_components = self.components(from)?;
+            let to_components = self.components(to)?;
             self.require_writable()?;
-        }
-        if components.is_empty() {
-            return Err(vfs_error(Errno::EISDIR));
-        }
-        self.validate_parents(&components)?;
+            if from_components.is_empty() || to_components.is_empty() {
+                return Err(vfs_error(Errno::EINVAL));
+            }
 
-        let existing = match self.kind_at(&components)? {
-            Some(Kind::Directory { .. }) => return Err(vfs_error(Errno::EISDIR)),
-            Some(Kind::File(file)) => Some(file),
-            None => None,
-        };
-        let key = self.key(&components);
+            let source = match self.kind_at(&from_components, ctx).await? {
+                Some(kind) => kind,
+                None => {
+                    self.validate_parents(&from_components, ctx).await?;
+                    return Err(vfs_error(Errno::ENOENT));
+                }
+            };
+            if from_components == to_components {
+                return Ok(());
+            }
 
-        if !mode.write {
-            return match existing {
+            if matches!(source, Kind::Directory { .. })
+                && to_components.starts_with(&from_components)
+            {
+                return Err(vfs_error(Errno::EINVAL));
+            }
+
+            let target = self.kind_at(&to_components, ctx).await?;
+            if target.is_none() {
+                self.validate_parents(&to_components, ctx).await?;
+            }
+            match (&source, target) {
+                (Kind::File(_), Some(Kind::Directory { .. })) => {
+                    return Err(vfs_error(Errno::EISDIR));
+                }
+                (Kind::Directory { .. }, Some(Kind::File(_))) => {
+                    return Err(vfs_error(Errno::ENOTDIR));
+                }
+                (Kind::Directory { .. }, Some(Kind::Directory { nonempty: true })) => {
+                    return Err(vfs_error(Errno::ENOTEMPTY));
+                }
+                _ => {}
+            }
+
+            match &source {
+                Kind::File(file) => {
+                    self.rename_file(&from_components, &to_components, file, ctx)
+                        .await?
+                }
+                Kind::Directory { .. } => {
+                    if !self.config.directory_rename {
+                        return Err(vfs_error(Errno::EXDEV));
+                    }
+                    self.rename_directory(&from_components, &to_components, ctx)
+                        .await?;
+                }
+            }
+
+            self.preserve_directory(&from_components[..from_components.len() - 1], ctx)
+                .await
+        })
+    }
+
+    fn unlink<'a>(&'a self, path: &'a str, ctx: &'a VfsContext) -> VfsFuture<'a, ()> {
+        Box::pin(async move {
+            let components = self.components(path)?;
+            self.require_writable()?;
+            if components.is_empty() {
+                return Err(vfs_error(Errno::EISDIR));
+            }
+            let file = match self.kind_at(&components, ctx).await? {
+                Some(Kind::Directory { .. }) => return Err(vfs_error(Errno::EISDIR)),
+                Some(Kind::File(file)) => file,
+                None => {
+                    self.validate_parents(&components, ctx).await?;
+                    return Err(vfs_error(Errno::ENOENT));
+                }
+            };
+
+            run_cancellable_remote(
+                ctx,
+                self.ops.delete(DeleteRequest {
+                    bucket: self.bucket.clone(),
+                    key: self.key(&components),
+                    precondition: self.precondition(Precondition::Match(file.etag)),
+                }),
+            )
+            .await
+            .map_err(RemoteError::into_vfs)?;
+            self.preserve_directory(&components[..components.len() - 1], ctx)
+                .await
+        })
+    }
+
+    fn rmdir<'a>(&'a self, path: &'a str, ctx: &'a VfsContext) -> VfsFuture<'a, ()> {
+        Box::pin(async move {
+            let components = self.components(path)?;
+            self.require_writable()?;
+            if components.is_empty() {
+                return Err(vfs_error(Errno::EBUSY));
+            }
+            match self.kind_at(&components, ctx).await? {
+                Some(Kind::File(_)) => return Err(vfs_error(Errno::ENOTDIR)),
+                Some(Kind::Directory { nonempty: true }) => {
+                    return Err(vfs_error(Errno::ENOTEMPTY));
+                }
+                Some(Kind::Directory { .. }) => {}
+                None => {
+                    self.validate_parents(&components, ctx).await?;
+                    return Err(vfs_error(Errno::ENOENT));
+                }
+            }
+
+            match run_cancellable_remote(
+                ctx,
+                self.ops.delete(DeleteRequest {
+                    bucket: self.bucket.clone(),
+                    key: self.directory_prefix(&components),
+                    precondition: Precondition::None,
+                }),
+            )
+            .await
+            {
+                Ok(()) | Err(RemoteError::Missing) => {}
+                Err(err) => return Err(err.into_vfs()),
+            }
+            self.preserve_directory(&components[..components.len() - 1], ctx)
+                .await
+        })
+    }
+
+    fn open<'a>(
+        &'a self,
+        path: &'a str,
+        mode: OpenMode,
+        ctx: &'a VfsContext,
+    ) -> VfsFuture<'a, FileHandle> {
+        Box::pin(async move {
+            mode.validate()?;
+            let components = self.components(path)?;
+            if mode.write || mode.create {
+                // Refused before any request so a read-only mount costs nothing.
+                // A creating mode mutates the bucket even without write access.
+                self.require_writable()?;
+            }
+            if components.is_empty() {
+                return Err(vfs_error(Errno::EISDIR));
+            }
+
+            let existing = match self.kind_at(&components, ctx).await? {
+                Some(Kind::Directory { .. }) => return Err(vfs_error(Errno::EISDIR)),
+                Some(Kind::File(file)) => Some(file),
+                None => {
+                    self.validate_parents(&components, ctx).await?;
+                    None
+                }
+            };
+            let key = self.key(&components);
+
+            if !mode.write {
+                return match existing {
+                    Some(file) => {
+                        if mode.create_new {
+                            return Err(vfs_error(Errno::EEXIST));
+                        }
+                        self.insert_handle(key, mode, Staging::Remote(file))
+                    }
+                    // A read handle that also creates lands an empty object on
+                    // close; its writes still fail with `EBADF`.
+                    None if mode.create => self.insert_handle(
+                        key,
+                        mode,
+                        Staging::Buffer(Buffer {
+                            source: None,
+                            precondition: creation_precondition(mode),
+                            bytes: Some(Vec::new()),
+                            dirty: true,
+                        }),
+                    ),
+                    None => Err(vfs_error(Errno::ENOENT)),
+                };
+            }
+
+            let staging = match existing {
                 Some(file) => {
                     if mode.create_new {
                         return Err(vfs_error(Errno::EEXIST));
                     }
-                    self.insert_handle(key, mode, Staging::Remote(file))
+                    let precondition = Precondition::Match(file.etag.clone());
+                    if mode.truncate && !mode.read {
+                        Staging::Stream(Stream::new(precondition))
+                    } else if mode.truncate {
+                        Staging::Buffer(Buffer {
+                            source: Some(file),
+                            precondition,
+                            bytes: Some(Vec::new()),
+                            dirty: true,
+                        })
+                    } else {
+                        // Left unmaterialized so `touch` on an existing object and
+                        // an unwritten read-write open cost no download; reads
+                        // before the first write stream via ranged GETs.
+                        Staging::Buffer(Buffer {
+                            source: Some(file),
+                            precondition,
+                            bytes: None,
+                            dirty: false,
+                        })
+                    }
                 }
-                // A read handle that also creates lands an empty object on
-                // close; its writes still fail with `EBADF`.
-                None if mode.create => self.insert_handle(
-                    key,
-                    mode,
-                    Staging::Buffer(Buffer {
-                        source: None,
-                        precondition: creation_precondition(mode),
-                        bytes: Some(Vec::new()),
-                        dirty: true,
-                    }),
-                ),
-                None => Err(vfs_error(Errno::ENOENT)),
+                None => {
+                    if !mode.create {
+                        return Err(vfs_error(Errno::ENOENT));
+                    }
+                    let precondition = creation_precondition(mode);
+                    if mode.read {
+                        Staging::Buffer(Buffer {
+                            source: None,
+                            precondition,
+                            bytes: Some(Vec::new()),
+                            dirty: true,
+                        })
+                    } else {
+                        Staging::Stream(Stream::new(precondition))
+                    }
+                }
             };
-        }
+            self.insert_handle(key, mode, staging)
+        })
+    }
 
-        let staging = match existing {
-            Some(file) => {
-                if mode.create_new {
-                    return Err(vfs_error(Errno::EEXIST));
-                }
-                let precondition = Precondition::Match(file.etag.clone());
-                if mode.truncate && !mode.read {
-                    Staging::Stream(Stream::new(precondition))
-                } else if mode.truncate {
-                    Staging::Buffer(Buffer {
-                        source: Some(file),
-                        precondition,
-                        bytes: Some(Vec::new()),
-                        dirty: true,
+    fn read_at<'a>(
+        &'a self,
+        handle: FileHandle,
+        offset: u64,
+        mut buf: Vec<u8>,
+        ctx: &'a VfsContext,
+    ) -> VfsFuture<'a, (Vec<u8>, usize)> {
+        Box::pin(async move {
+            let shared = self.handle_state(handle)?;
+            let n = self.read_resolved(&shared, offset, &mut buf, ctx).await?;
+            Ok((buf, n))
+        })
+    }
+
+    fn write_at<'a>(
+        &'a self,
+        handle: FileHandle,
+        offset: u64,
+        data: Vec<u8>,
+        ctx: &'a VfsContext,
+    ) -> VfsFuture<'a, usize> {
+        Box::pin(async move {
+            let shared = self.handle_state(handle)?;
+            self.write_resolved(&shared, offset, &data, ctx).await
+        })
+    }
+
+    fn truncate<'a>(
+        &'a self,
+        handle: FileHandle,
+        len: u64,
+        ctx: &'a VfsContext,
+    ) -> VfsFuture<'a, ()> {
+        Box::pin(async move {
+            let shared = self.handle_state(handle)?;
+            self.truncate_resolved(&shared, len, ctx).await
+        })
+    }
+
+    fn abort<'a>(&'a self, handle: FileHandle, _ctx: &'a VfsContext) -> VfsFuture<'a, ()> {
+        Box::pin(async move {
+            let shared = self
+                .state()
+                .handles
+                .remove(&handle)
+                .ok_or(vfs_error(Errno::EBADF))?;
+            let mut state = shared.lock().await;
+            // Under the lock, so a writer that resolved this handle before it left
+            // the table finds it released instead of opening an upload nothing will
+            // complete or abort.
+            state.released = true;
+            if let Staging::Stream(stream) = &state.staging
+                && let Some(upload) = &stream.upload
+            {
+                self.ops
+                    .abort_upload(AbortUploadRequest {
+                        bucket: self.bucket.clone(),
+                        key: state.key.clone(),
+                        upload_id: upload.id.clone(),
                     })
-                } else {
-                    // Left unmaterialized so `touch` on an existing object and
-                    // an unwritten read-write open cost no download.
-                    Staging::Buffer(Buffer {
-                        source: Some(file),
-                        precondition,
-                        bytes: None,
-                        dirty: false,
-                    })
-                }
+                    .await
+                    .map_err(RemoteError::into_vfs)?;
             }
-            None => {
-                if !mode.create {
-                    return Err(vfs_error(Errno::ENOENT));
-                }
-                let precondition = creation_precondition(mode);
-                if mode.read {
-                    Staging::Buffer(Buffer {
-                        source: None,
-                        precondition,
-                        bytes: Some(Vec::new()),
-                        dirty: true,
-                    })
-                } else {
-                    Staging::Stream(Stream::new(precondition))
-                }
-            }
-        };
-        self.insert_handle(key, mode, staging)
+            Ok(())
+        })
     }
 
-    fn read_at(&self, handle: FileHandle, offset: u64, buf: &mut [u8]) -> VfsResult<usize> {
-        self.read_resolved(&self.handle_state(handle)?, offset, buf)
-    }
-
-    fn write_at(&self, handle: FileHandle, offset: u64, data: &[u8]) -> VfsResult<usize> {
-        self.write_resolved(&self.handle_state(handle)?, offset, data)
-    }
-
-    fn truncate(&self, handle: FileHandle, len: u64) -> VfsResult<()> {
-        self.truncate_resolved(&self.handle_state(handle)?, len)
-    }
-
-    fn abort(&self, handle: FileHandle) -> VfsResult<()> {
-        let shared = self
-            .state()
-            .handles
-            .remove(&handle)
-            .ok_or(vfs_error(Errno::EBADF))?;
-        let mut state = shared.lock().unwrap_or_else(PoisonError::into_inner);
-        // Under the lock, so a writer that resolved this handle before it left
-        // the table finds it released instead of opening an upload nothing will
-        // complete or abort.
-        state.released = true;
-        if let Staging::Stream(stream) = &state.staging
-            && let Some(upload) = &stream.upload
-        {
-            self.ops
-                .abort_upload(AbortUploadRequest {
-                    bucket: self.bucket.clone(),
-                    key: state.key.clone(),
-                    upload_id: upload.id.clone(),
-                })
-                .map_err(RemoteError::into_vfs)?;
-        }
-        Ok(())
-    }
-
-    fn close(&self, handle: FileHandle) -> VfsResult<()> {
-        let shared = self
-            .state()
-            .handles
-            .remove(&handle)
-            .ok_or(vfs_error(Errno::EBADF))?;
-        let mut state = shared.lock().unwrap_or_else(PoisonError::into_inner);
-        state.released = true;
-        self.commit(&mut state)
+    fn close<'a>(&'a self, handle: FileHandle, ctx: &'a VfsContext) -> VfsFuture<'a, ()> {
+        Box::pin(async move {
+            let shared = self
+                .state()
+                .handles
+                .remove(&handle)
+                .ok_or(vfs_error(Errno::EBADF))?;
+            let mut state = shared.lock().await;
+            state.released = true;
+            self.commit(&mut state, ctx).await
+        })
     }
 }
 
 impl S3Vfs {
     /// Reads through a handle already resolved from the table.
-    fn read_resolved(
+    async fn read_resolved(
         &self,
-        shared: &Arc<Mutex<HandleState>>,
+        shared: &Arc<tokio::sync::Mutex<HandleState>>,
         offset: u64,
         buf: &mut [u8],
+        ctx: &VfsContext,
     ) -> VfsResult<usize> {
-        let mut state = shared.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut state = shared.lock().await;
         if state.released {
             return Err(vfs_error(Errno::EBADF));
         }
@@ -1018,6 +1284,9 @@ impl S3Vfs {
 
         let (key, remote) = match &state.staging {
             Staging::Remote(file) => (state.key.clone(), Some(file.clone())),
+            Staging::Buffer(buffer) if buffer.bytes.is_none() && !buffer.dirty => {
+                (state.key.clone(), buffer.source.clone())
+            }
             Staging::Buffer(_) => (state.key.clone(), None),
             Staging::Stream(_) | Staging::Failed(_) => return Err(vfs_error(Errno::EBADF)),
         };
@@ -1026,13 +1295,13 @@ impl S3Vfs {
             // Ranged reads do not touch handle state, so the lock is released
             // before the request.
             drop(state);
-            return self.read_remote(&key, &file, offset, buf);
+            return self.read_remote(&key, &file, offset, buf, ctx).await;
         }
 
         let Staging::Buffer(buffer) = &mut state.staging else {
             return Err(vfs_error(Errno::EBADF));
         };
-        let bytes = self.materialize(&key, buffer)?;
+        let bytes = self.materialize(&key, buffer, ctx).await?;
         let offset = usize::try_from(offset).map_err(|_| vfs_error(Errno::EINVAL))?;
         if buf.is_empty() || offset >= bytes.len() {
             return Ok(0);
@@ -1043,13 +1312,14 @@ impl S3Vfs {
     }
 
     /// Writes through a handle already resolved from the table.
-    fn write_resolved(
+    async fn write_resolved(
         &self,
-        shared: &Arc<Mutex<HandleState>>,
+        shared: &Arc<tokio::sync::Mutex<HandleState>>,
         offset: u64,
         data: &[u8],
+        ctx: &VfsContext,
     ) -> VfsResult<usize> {
-        let mut state = shared.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut state = shared.lock().await;
         if state.released {
             return Err(vfs_error(Errno::EBADF));
         }
@@ -1069,7 +1339,7 @@ impl S3Vfs {
             Staging::Failed(err) => Err(*err),
             Staging::Remote(_) => Err(vfs_error(Errno::EBADF)),
             Staging::Buffer(buffer) => {
-                let bytes = self.materialize(&key, buffer)?;
+                let bytes = self.materialize(&key, buffer, ctx).await?;
                 let start = if append {
                     bytes.len()
                 } else {
@@ -1092,8 +1362,12 @@ impl S3Vfs {
                     // uploaded part and can no longer be staged in memory.
                     return Err(vfs_error(Errno::EFBIG));
                 }
-                let result = (|| {
-                    self.fill_gap(&key, stream, target)?;
+                let final_end = target
+                    .checked_add(u64::try_from(data.len()).map_err(|_| vfs_error(Errno::EINVAL))?)
+                    .ok_or(vfs_error(Errno::EINVAL))?;
+                self.check_stream_len(final_end)?;
+                let result = async {
+                    self.fill_gap(&key, stream, target, ctx).await?;
                     let start = usize::try_from(target - stream.flushed)
                         .map_err(|_| vfs_error(Errno::EINVAL))?;
                     let end = start
@@ -1103,11 +1377,12 @@ impl S3Vfs {
                         stream.buffer.resize(end, 0);
                     }
                     stream.buffer[start..end].copy_from_slice(data);
-                    self.flush_parts(&key, stream)?;
+                    self.flush_parts(&key, stream, ctx).await?;
                     Ok(data.len())
-                })();
+                }
+                .await;
                 if let Err(err) = result {
-                    self.fail_stream(&mut state, err);
+                    self.fail_stream(&mut state, err).await;
                 }
                 result
             }
@@ -1115,10 +1390,15 @@ impl S3Vfs {
     }
 
     /// Truncates through a handle already resolved from the table.
-    fn truncate_resolved(&self, shared: &Arc<Mutex<HandleState>>, len: u64) -> VfsResult<()> {
-        let mut state = shared.lock().unwrap_or_else(PoisonError::into_inner);
+    async fn truncate_resolved(
+        &self,
+        shared: &Arc<tokio::sync::Mutex<HandleState>>,
+        len: u64,
+        ctx: &VfsContext,
+    ) -> VfsResult<()> {
+        let mut state = shared.lock().await;
         if state.released {
-            return Err(vfs_error(Errno::EINVAL));
+            return Err(vfs_error(Errno::EBADF));
         }
         if !state.mode.write {
             return Err(vfs_error(Errno::EINVAL));
@@ -1129,7 +1409,7 @@ impl S3Vfs {
             Staging::Failed(err) => Err(*err),
             Staging::Remote(_) => Err(vfs_error(Errno::EINVAL)),
             Staging::Buffer(buffer) => {
-                let bytes = self.materialize(&key, buffer)?;
+                let bytes = self.materialize(&key, buffer, ctx).await?;
                 let len = usize::try_from(len).map_err(|_| vfs_error(Errno::EFBIG))?;
                 self.resize_staged(bytes, len)?;
                 buffer.dirty = true;
@@ -1139,10 +1419,11 @@ impl S3Vfs {
                 if len < stream.flushed {
                     return Err(vfs_error(Errno::EFBIG));
                 }
+                self.check_stream_len(len)?;
                 if len > stream.end()? {
-                    let result = self.fill_gap(&key, stream, len);
+                    let result = self.fill_gap(&key, stream, len, ctx).await;
                     if let Err(err) = result {
-                        self.fail_stream(&mut state, err);
+                        self.fail_stream(&mut state, err).await;
                     }
                     return result;
                 }
@@ -1154,23 +1435,24 @@ impl S3Vfs {
         }
     }
 
-    fn fail_stream(&self, state: &mut HandleState, error: VfsError) {
+    async fn fail_stream(&self, state: &mut HandleState, error: VfsError) {
         // Consume all publishable state at the failure boundary, so explicit
         // close, guest teardown, and subsequent writes cannot commit a prefix.
         if let Staging::Stream(stream) =
             std::mem::replace(&mut state.staging, Staging::Failed(error))
             && let Some(upload) = stream.upload
         {
-            self.abort_upload(&state.key, &upload);
+            self.abort_upload(&state.key, &upload).await;
         }
     }
 
-    fn read_remote(
+    async fn read_remote(
         &self,
         key: &str,
         file: &RemoteFile,
         offset: u64,
         buf: &mut [u8],
+        ctx: &VfsContext,
     ) -> VfsResult<usize> {
         if buf.is_empty() || offset >= file.len {
             return Ok(0);
@@ -1184,17 +1466,19 @@ impl S3Vfs {
             .ok_or(vfs_error(Errno::EIO))?;
         let range = format!("bytes={offset}-{end}");
         let expected_content_range = format!("bytes {offset}-{end}/{}", file.len);
-        let response = self
-            .ops
-            .get(GetRequest {
+        let response = run_cancellable_remote(
+            ctx,
+            self.ops.get(GetRequest {
                 bucket: self.bucket.clone(),
                 key: key.to_owned(),
                 range,
                 if_match: file.etag.clone(),
                 expected_len: requested,
                 expected_content_range: expected_content_range.clone(),
-            })
-            .map_err(RemoteError::into_vfs)?;
+            }),
+        )
+        .await
+        .map_err(RemoteError::into_vfs)?;
 
         let expected = usize::try_from(requested).map_err(|_| vfs_error(Errno::EIO))?;
         if response.body.len() != expected
@@ -1209,10 +1493,57 @@ impl S3Vfs {
     }
 }
 
+async fn join2<F1, F2>(f1: F1, f2: F2) -> (F1::Output, F2::Output)
+where
+    F1: Future,
+    F2: Future,
+{
+    let mut f1 = std::pin::pin!(f1);
+    let mut f2 = std::pin::pin!(f2);
+    let mut r1 = None;
+    let mut r2 = None;
+    std::future::poll_fn(|cx| {
+        if r1.is_none()
+            && let std::task::Poll::Ready(v) = f1.as_mut().poll(cx)
+        {
+            r1 = Some(v);
+        }
+        if r2.is_none()
+            && let std::task::Poll::Ready(v) = f2.as_mut().poll(cx)
+        {
+            r2 = Some(v);
+        }
+        if r1.is_some() && r2.is_some() {
+            std::task::Poll::Ready((r1.take().unwrap(), r2.take().unwrap()))
+        } else {
+            std::task::Poll::Pending
+        }
+    })
+    .await
+}
+
+async fn run_cancellable_remote<F, T>(ctx: &VfsContext, fut: F) -> Result<T, RemoteError>
+where
+    F: Future<Output = Result<T, RemoteError>>,
+{
+    if ctx.is_cancelled() {
+        return Err(RemoteError::Io);
+    }
+    let mut cancelled = std::pin::pin!(ctx.cancelled());
+    let mut fut = std::pin::pin!(fut);
+    std::future::poll_fn(|cx| {
+        if cancelled.as_mut().poll(cx).is_ready() {
+            return std::task::Poll::Ready(Err(RemoteError::Io));
+        }
+        fut.as_mut().poll(cx)
+    })
+    .await
+}
+
 #[derive(Debug)]
 struct State {
     next_handle: u64,
-    handles: BTreeMap<FileHandle, Arc<Mutex<HandleState>>>,
+    handles: BTreeMap<FileHandle, Arc<tokio::sync::Mutex<HandleState>>>,
 }
 
 #[derive(Debug)]
@@ -1361,16 +1692,16 @@ const fn vfs_error(errno: Errno) -> VfsError {
 }
 
 trait S3Ops: Send + Sync {
-    fn head(&self, request: HeadRequest) -> Result<HeadResult, RemoteError>;
-    fn list(&self, request: ListRequest) -> Result<ListResult, RemoteError>;
-    fn get(&self, request: GetRequest) -> Result<GetResult, RemoteError>;
-    fn put(&self, request: PutRequest) -> Result<(), RemoteError>;
-    fn delete(&self, request: DeleteRequest) -> Result<(), RemoteError>;
-    fn copy(&self, request: CopyRequest) -> Result<(), RemoteError>;
-    fn create_upload(&self, request: CreateUploadRequest) -> Result<String, RemoteError>;
-    fn upload_part(&self, request: UploadPartRequest) -> Result<String, RemoteError>;
-    fn complete_upload(&self, request: CompleteUploadRequest) -> Result<(), RemoteError>;
-    fn abort_upload(&self, request: AbortUploadRequest) -> Result<(), RemoteError>;
+    fn head<'a>(&'a self, request: HeadRequest) -> OpsFuture<'a, HeadResult>;
+    fn list<'a>(&'a self, request: ListRequest) -> OpsFuture<'a, ListResult>;
+    fn get<'a>(&'a self, request: GetRequest) -> OpsFuture<'a, GetResult>;
+    fn put<'a>(&'a self, request: PutRequest) -> OpsFuture<'a, ()>;
+    fn delete<'a>(&'a self, request: DeleteRequest) -> OpsFuture<'a, ()>;
+    fn copy<'a>(&'a self, request: CopyRequest) -> OpsFuture<'a, ()>;
+    fn create_upload<'a>(&'a self, request: CreateUploadRequest) -> OpsFuture<'a, String>;
+    fn upload_part<'a>(&'a self, request: UploadPartRequest) -> OpsFuture<'a, String>;
+    fn complete_upload<'a>(&'a self, request: CompleteUploadRequest) -> OpsFuture<'a, ()>;
+    fn abort_upload<'a>(&'a self, request: AbortUploadRequest) -> OpsFuture<'a, ()>;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1507,10 +1838,10 @@ struct AwsS3Ops {
 }
 
 impl S3Ops for AwsS3Ops {
-    fn head(&self, request: HeadRequest) -> Result<HeadResult, RemoteError> {
-        let client = self.client.clone();
-        run_sdk(async move {
-            let output = client
+    fn head<'a>(&'a self, request: HeadRequest) -> OpsFuture<'a, HeadResult> {
+        Box::pin(async move {
+            let output = self
+                .client
                 .head_object()
                 .bucket(request.bucket)
                 .key(request.key)
@@ -1532,11 +1863,11 @@ impl S3Ops for AwsS3Ops {
         })
     }
 
-    fn list(&self, request: ListRequest) -> Result<ListResult, RemoteError> {
-        let client = self.client.clone();
-        run_sdk(async move {
+    fn list<'a>(&'a self, request: ListRequest) -> OpsFuture<'a, ListResult> {
+        Box::pin(async move {
             let delimiter = Some(request.delimiter).filter(|value| !value.is_empty());
-            let output = client
+            let output = self
+                .client
                 .list_objects_v2()
                 .bucket(request.bucket)
                 .prefix(request.prefix)
@@ -1573,10 +1904,10 @@ impl S3Ops for AwsS3Ops {
         })
     }
 
-    fn get(&self, request: GetRequest) -> Result<GetResult, RemoteError> {
-        let client = self.client.clone();
-        run_sdk(async move {
-            let output = client
+    fn get<'a>(&'a self, request: GetRequest) -> OpsFuture<'a, GetResult> {
+        Box::pin(async move {
+            let output = self
+                .client
                 .get_object()
                 .bucket(request.bucket)
                 .key(request.key)
@@ -1612,10 +1943,10 @@ impl S3Ops for AwsS3Ops {
         })
     }
 
-    fn put(&self, request: PutRequest) -> Result<(), RemoteError> {
-        let client = self.client.clone();
-        run_sdk(async move {
-            let mut call = client
+    fn put<'a>(&'a self, request: PutRequest) -> OpsFuture<'a, ()> {
+        Box::pin(async move {
+            let mut call = self
+                .client
                 .put_object()
                 .bucket(request.bucket)
                 .key(request.key)
@@ -1633,10 +1964,10 @@ impl S3Ops for AwsS3Ops {
         })
     }
 
-    fn delete(&self, request: DeleteRequest) -> Result<(), RemoteError> {
-        let client = self.client.clone();
-        run_sdk(async move {
-            let mut call = client
+    fn delete<'a>(&'a self, request: DeleteRequest) -> OpsFuture<'a, ()> {
+        Box::pin(async move {
+            let mut call = self
+                .client
                 .delete_object()
                 .bucket(request.bucket)
                 .key(request.key);
@@ -1652,11 +1983,11 @@ impl S3Ops for AwsS3Ops {
         })
     }
 
-    fn copy(&self, request: CopyRequest) -> Result<(), RemoteError> {
-        let client = self.client.clone();
-        run_sdk(async move {
+    fn copy<'a>(&'a self, request: CopyRequest) -> OpsFuture<'a, ()> {
+        Box::pin(async move {
             let source = format!("{}/{}", request.bucket, uri_encode_key(&request.source_key));
-            let mut call = client
+            let mut call = self
+                .client
                 .copy_object()
                 .bucket(request.bucket)
                 .key(request.key)
@@ -1671,10 +2002,10 @@ impl S3Ops for AwsS3Ops {
         })
     }
 
-    fn create_upload(&self, request: CreateUploadRequest) -> Result<String, RemoteError> {
-        let client = self.client.clone();
-        run_sdk(async move {
-            let output = client
+    fn create_upload<'a>(&'a self, request: CreateUploadRequest) -> OpsFuture<'a, String> {
+        Box::pin(async move {
+            let output = self
+                .client
                 .create_multipart_upload()
                 .bucket(request.bucket)
                 .key(request.key)
@@ -1689,10 +2020,10 @@ impl S3Ops for AwsS3Ops {
         })
     }
 
-    fn upload_part(&self, request: UploadPartRequest) -> Result<String, RemoteError> {
-        let client = self.client.clone();
-        run_sdk(async move {
-            let output = client
+    fn upload_part<'a>(&'a self, request: UploadPartRequest) -> OpsFuture<'a, String> {
+        Box::pin(async move {
+            let output = self
+                .client
                 .upload_part()
                 .bucket(request.bucket)
                 .key(request.key)
@@ -1711,9 +2042,8 @@ impl S3Ops for AwsS3Ops {
         })
     }
 
-    fn complete_upload(&self, request: CompleteUploadRequest) -> Result<(), RemoteError> {
-        let client = self.client.clone();
-        run_sdk(async move {
+    fn complete_upload<'a>(&'a self, request: CompleteUploadRequest) -> OpsFuture<'a, ()> {
+        Box::pin(async move {
             let parts = request
                 .parts
                 .into_iter()
@@ -1727,7 +2057,8 @@ impl S3Ops for AwsS3Ops {
             let completed = aws_sdk_s3::types::CompletedMultipartUpload::builder()
                 .set_parts(Some(parts))
                 .build();
-            let mut call = client
+            let mut call = self
+                .client
                 .complete_multipart_upload()
                 .bucket(request.bucket)
                 .key(request.key)
@@ -1745,10 +2076,9 @@ impl S3Ops for AwsS3Ops {
         })
     }
 
-    fn abort_upload(&self, request: AbortUploadRequest) -> Result<(), RemoteError> {
-        let client = self.client.clone();
-        run_sdk(async move {
-            client
+    fn abort_upload<'a>(&'a self, request: AbortUploadRequest) -> OpsFuture<'a, ()> {
+        Box::pin(async move {
+            self.client
                 .abort_multipart_upload()
                 .bucket(request.bucket)
                 .key(request.key)
@@ -1842,36 +2172,10 @@ fn classify_remote(code: Option<&str>, status: Option<u16>) -> RemoteError {
         _ => RemoteError::Io,
     }
 }
-
-fn run_sdk<F, T>(future: F) -> Result<T, RemoteError>
-where
-    F: Future<Output = Result<T, RemoteError>> + Send + 'static,
-    T: Send + 'static,
-{
-    static RUNTIME: OnceLock<Result<tokio::runtime::Runtime, ()>> = OnceLock::new();
-    let runtime = RUNTIME
-        .get_or_init(|| {
-            tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(2)
-                .enable_all()
-                .thread_name("tinysandbox-s3")
-                .build()
-                .map_err(|_| ())
-        })
-        .as_ref()
-        .map_err(|_| RemoteError::Io)?;
-
-    let (sender, receiver) = mpsc::sync_channel(1);
-    runtime.spawn(async move {
-        let _ = sender.send(future.await);
-    });
-    receiver.recv().map_err(|_| RemoteError::Io)?
-}
 #[cfg(test)]
 mod tests {
     use std::collections::VecDeque;
     use std::sync::{Arc, Mutex, PoisonError};
-    use std::thread;
 
     use super::*;
 
@@ -1916,80 +2220,159 @@ mod tests {
         }
     }
 
+    fn block_on<F: Future>(future: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime")
+            .block_on(future)
+    }
+
+    impl S3Vfs {
+        fn stat(&self, path: &str) -> VfsResult<Metadata> {
+            let ctx = VfsContext::unscoped();
+            block_on(AsyncVfs::stat(self, path, &ctx))
+        }
+        fn readdir(&self, path: &str) -> VfsResult<Vec<DirEntry>> {
+            let ctx = VfsContext::unscoped();
+            block_on(AsyncVfs::readdir(self, path, &ctx))
+        }
+        fn mkdir(&self, path: &str) -> VfsResult<()> {
+            let ctx = VfsContext::unscoped();
+            block_on(AsyncVfs::mkdir(self, path, &ctx))
+        }
+        fn rename(&self, from: &str, to: &str) -> VfsResult<()> {
+            let ctx = VfsContext::unscoped();
+            block_on(AsyncVfs::rename(self, from, to, &ctx))
+        }
+        fn unlink(&self, path: &str) -> VfsResult<()> {
+            let ctx = VfsContext::unscoped();
+            block_on(AsyncVfs::unlink(self, path, &ctx))
+        }
+        fn rmdir(&self, path: &str) -> VfsResult<()> {
+            let ctx = VfsContext::unscoped();
+            block_on(AsyncVfs::rmdir(self, path, &ctx))
+        }
+        fn open(&self, path: &str, mode: OpenMode) -> VfsResult<FileHandle> {
+            let ctx = VfsContext::unscoped();
+            block_on(AsyncVfs::open(self, path, mode, &ctx))
+        }
+        fn read_at(&self, handle: FileHandle, offset: u64, buf: &mut [u8]) -> VfsResult<usize> {
+            let ctx = VfsContext::unscoped();
+            let (out, n) = block_on(AsyncVfs::read_at(
+                self,
+                handle,
+                offset,
+                vec![0; buf.len()],
+                &ctx,
+            ))?;
+            buf[..n].copy_from_slice(&out[..n]);
+            Ok(n)
+        }
+        fn write_at(&self, handle: FileHandle, offset: u64, data: &[u8]) -> VfsResult<usize> {
+            let ctx = VfsContext::unscoped();
+            block_on(AsyncVfs::write_at(
+                self,
+                handle,
+                offset,
+                data.to_vec(),
+                &ctx,
+            ))
+        }
+        fn truncate(&self, handle: FileHandle, len: u64) -> VfsResult<()> {
+            let ctx = VfsContext::unscoped();
+            block_on(AsyncVfs::truncate(self, handle, len, &ctx))
+        }
+        fn close(&self, handle: FileHandle) -> VfsResult<()> {
+            let ctx = VfsContext::unscoped();
+            block_on(AsyncVfs::close(self, handle, &ctx))
+        }
+        fn abort(&self, handle: FileHandle) -> VfsResult<()> {
+            let ctx = VfsContext::unscoped();
+            block_on(AsyncVfs::abort(self, handle, &ctx))
+        }
+    }
+
     impl S3Ops for FakeOps {
-        fn head(&self, request: HeadRequest) -> Result<HeadResult, RemoteError> {
-            match self.next() {
+        fn head<'a>(&'a self, request: HeadRequest) -> OpsFuture<'a, HeadResult> {
+            let result = match self.next() {
                 Call::Head(expected, result) => {
                     assert_eq!(request, expected);
                     result
                 }
                 other => panic!("expected head call, got {other:?}"),
-            }
+            };
+            Box::pin(std::future::ready(result))
         }
 
-        fn list(&self, request: ListRequest) -> Result<ListResult, RemoteError> {
-            match self.next() {
+        fn list<'a>(&'a self, request: ListRequest) -> OpsFuture<'a, ListResult> {
+            let result = match self.next() {
                 Call::List(expected, result) => {
                     assert_eq!(request, expected);
                     result
                 }
                 other => panic!("expected list call, got {other:?}"),
-            }
+            };
+            Box::pin(std::future::ready(result))
         }
 
-        fn get(&self, request: GetRequest) -> Result<GetResult, RemoteError> {
-            match self.next() {
+        fn get<'a>(&'a self, request: GetRequest) -> OpsFuture<'a, GetResult> {
+            let result = match self.next() {
                 Call::Get(expected, result) => {
                     assert_eq!(request, expected);
                     result
                 }
                 other => panic!("expected get call, got {other:?}"),
-            }
+            };
+            Box::pin(std::future::ready(result))
         }
 
-        fn put(&self, request: PutRequest) -> Result<(), RemoteError> {
-            match self.next() {
+        fn put<'a>(&'a self, request: PutRequest) -> OpsFuture<'a, ()> {
+            let result = match self.next() {
                 Call::Put(expected, result) => {
                     assert_eq!(request, expected);
                     result
                 }
                 other => panic!("expected put call, got {other:?}"),
-            }
+            };
+            Box::pin(std::future::ready(result))
         }
 
-        fn delete(&self, request: DeleteRequest) -> Result<(), RemoteError> {
-            match self.next() {
+        fn delete<'a>(&'a self, request: DeleteRequest) -> OpsFuture<'a, ()> {
+            let result = match self.next() {
                 Call::Delete(expected, result) => {
                     assert_eq!(request, expected);
                     result
                 }
                 other => panic!("expected delete call, got {other:?}"),
-            }
+            };
+            Box::pin(std::future::ready(result))
         }
 
-        fn copy(&self, request: CopyRequest) -> Result<(), RemoteError> {
-            match self.next() {
+        fn copy<'a>(&'a self, request: CopyRequest) -> OpsFuture<'a, ()> {
+            let result = match self.next() {
                 Call::Copy(expected, result) => {
                     assert_eq!(request, expected);
                     result
                 }
                 other => panic!("expected copy call, got {other:?}"),
-            }
+            };
+            Box::pin(std::future::ready(result))
         }
 
-        fn create_upload(&self, _request: CreateUploadRequest) -> Result<String, RemoteError> {
+        fn create_upload<'a>(&'a self, _request: CreateUploadRequest) -> OpsFuture<'a, String> {
             panic!("scripted fake does not expect a multipart upload")
         }
 
-        fn upload_part(&self, _request: UploadPartRequest) -> Result<String, RemoteError> {
+        fn upload_part<'a>(&'a self, _request: UploadPartRequest) -> OpsFuture<'a, String> {
             panic!("scripted fake does not expect a multipart upload")
         }
 
-        fn complete_upload(&self, _request: CompleteUploadRequest) -> Result<(), RemoteError> {
+        fn complete_upload<'a>(&'a self, _request: CompleteUploadRequest) -> OpsFuture<'a, ()> {
             panic!("scripted fake does not expect a multipart upload")
         }
 
-        fn abort_upload(&self, _request: AbortUploadRequest) -> Result<(), RemoteError> {
+        fn abort_upload<'a>(&'a self, _request: AbortUploadRequest) -> OpsFuture<'a, ()> {
             panic!("scripted fake does not expect a multipart upload")
         }
     }
@@ -2006,6 +2389,8 @@ mod tests {
         fail_part: Option<i32>,
         mutations: usize,
         completed: usize,
+        heads: usize,
+        gets: usize,
         lists: Vec<ListRequest>,
         listed_entries: usize,
     }
@@ -2098,19 +2483,21 @@ mod tests {
     }
 
     impl S3Ops for FakeBucket {
-        fn head(&self, request: HeadRequest) -> Result<HeadResult, RemoteError> {
-            let state = self.state();
-            let object = state
+        fn head<'a>(&'a self, request: HeadRequest) -> OpsFuture<'a, HeadResult> {
+            let mut state = self.state();
+            state.heads += 1;
+            let result = state
                 .objects
                 .get(&request.key)
-                .ok_or(RemoteError::Missing)?;
-            Ok(HeadResult {
-                len: object.body.len() as u64,
-                etag: object.etag.clone(),
-            })
+                .ok_or(RemoteError::Missing)
+                .map(|object| HeadResult {
+                    len: object.body.len() as u64,
+                    etag: object.etag.clone(),
+                });
+            Box::pin(std::future::ready(result))
         }
 
-        fn list(&self, request: ListRequest) -> Result<ListResult, RemoteError> {
+        fn list<'a>(&'a self, request: ListRequest) -> OpsFuture<'a, ListResult> {
             let mut state = self.state();
             // A delimiter prefix counts toward MaxKeys just like an object.
             let mut entries = BTreeMap::new();
@@ -2160,72 +2547,85 @@ mod tests {
             }
             state.listed_entries += page.objects.len() + page.common_prefixes.len();
             state.lists.push(request);
-            Ok(page)
+            Box::pin(std::future::ready(Ok(page)))
         }
 
-        fn get(&self, request: GetRequest) -> Result<GetResult, RemoteError> {
-            let state = self.state();
-            let object = state
-                .objects
-                .get(&request.key)
-                .ok_or(RemoteError::Missing)?;
-            if object.etag != request.if_match {
-                return Err(RemoteError::Precondition);
-            }
-            let range = request
-                .range
-                .strip_prefix("bytes=")
-                .and_then(|range| range.split_once('-'))
-                .ok_or(RemoteError::Io)?;
-            let start: usize = range.0.parse().map_err(|_| RemoteError::Io)?;
-            let end: usize = range.1.parse().map_err(|_| RemoteError::Io)?;
-            let body = object
-                .body
-                .get(start..=end)
-                .ok_or(RemoteError::Io)?
-                .to_vec();
-            Ok(GetResult {
-                content_length: body.len() as u64,
-                body,
-                etag: Some(object.etag.clone()),
-                content_range: Some(format!("bytes {start}-{end}/{}", object.body.len())),
-            })
+        fn get<'a>(&'a self, request: GetRequest) -> OpsFuture<'a, GetResult> {
+            let mut state = self.state();
+            state.gets += 1;
+            let result = (|| {
+                let object = state
+                    .objects
+                    .get(&request.key)
+                    .ok_or(RemoteError::Missing)?;
+                if object.etag != request.if_match {
+                    return Err(RemoteError::Precondition);
+                }
+                let range = request
+                    .range
+                    .strip_prefix("bytes=")
+                    .and_then(|range| range.split_once('-'))
+                    .ok_or(RemoteError::Io)?;
+                let start: usize = range.0.parse().map_err(|_| RemoteError::Io)?;
+                let end: usize = range.1.parse().map_err(|_| RemoteError::Io)?;
+                let body = object
+                    .body
+                    .get(start..=end)
+                    .ok_or(RemoteError::Io)?
+                    .to_vec();
+                Ok(GetResult {
+                    content_length: body.len() as u64,
+                    body,
+                    etag: Some(object.etag.clone()),
+                    content_range: Some(format!("bytes {start}-{end}/{}", object.body.len())),
+                })
+            })();
+            Box::pin(std::future::ready(result))
         }
 
-        fn put(&self, request: PutRequest) -> Result<(), RemoteError> {
+        fn put<'a>(&'a self, request: PutRequest) -> OpsFuture<'a, ()> {
             let mut state = self.state();
             state.mutations += 1;
-            state.check(&request.key, &request.precondition)?;
-            state.store(request.key, request.body);
-            Ok(())
+            let result = (|| {
+                state.check(&request.key, &request.precondition)?;
+                state.store(request.key, request.body);
+                Ok(())
+            })();
+            Box::pin(std::future::ready(result))
         }
 
-        fn delete(&self, request: DeleteRequest) -> Result<(), RemoteError> {
+        fn delete<'a>(&'a self, request: DeleteRequest) -> OpsFuture<'a, ()> {
             let mut state = self.state();
             state.mutations += 1;
-            state.check(&request.key, &request.precondition)?;
-            state
-                .objects
-                .remove(&request.key)
-                .ok_or(RemoteError::Missing)
-                .map(|_| ())
+            let result = (|| {
+                state.check(&request.key, &request.precondition)?;
+                state
+                    .objects
+                    .remove(&request.key)
+                    .ok_or(RemoteError::Missing)
+                    .map(|_| ())
+            })();
+            Box::pin(std::future::ready(result))
         }
 
-        fn copy(&self, request: CopyRequest) -> Result<(), RemoteError> {
+        fn copy<'a>(&'a self, request: CopyRequest) -> OpsFuture<'a, ()> {
             let mut state = self.state();
             state.mutations += 1;
-            state.check(&request.source_key, &request.source_if_match)?;
-            let source = state
-                .objects
-                .get(&request.source_key)
-                .ok_or(RemoteError::Missing)?
-                .body
-                .clone();
-            state.store(request.key, source);
-            Ok(())
+            let result = (|| {
+                state.check(&request.source_key, &request.source_if_match)?;
+                let source = state
+                    .objects
+                    .get(&request.source_key)
+                    .ok_or(RemoteError::Missing)?
+                    .body
+                    .clone();
+                state.store(request.key, source);
+                Ok(())
+            })();
+            Box::pin(std::future::ready(result))
         }
 
-        fn create_upload(&self, request: CreateUploadRequest) -> Result<String, RemoteError> {
+        fn create_upload<'a>(&'a self, request: CreateUploadRequest) -> OpsFuture<'a, String> {
             let mut state = self.state();
             state.mutations += 1;
             state.next_upload += 1;
@@ -2237,69 +2637,79 @@ mod tests {
                     parts: BTreeMap::new(),
                 },
             );
-            Ok(id)
+            Box::pin(std::future::ready(Ok(id)))
         }
 
-        fn upload_part(&self, request: UploadPartRequest) -> Result<String, RemoteError> {
+        fn upload_part<'a>(&'a self, request: UploadPartRequest) -> OpsFuture<'a, String> {
             let mut state = self.state();
             state.mutations += 1;
-            if state.fail_part == Some(request.part_number) {
-                return Err(RemoteError::Io);
-            }
-            let upload = state
-                .uploads
-                .get_mut(&request.upload_id)
-                .ok_or(RemoteError::Missing)?;
-            assert_eq!(upload.key, request.key, "part uploaded to the wrong key");
-            upload.parts.insert(request.part_number, request.body);
-            Ok(format!("\"part-{}\"", request.part_number))
+            let result = (|| {
+                if state.fail_part == Some(request.part_number) {
+                    return Err(RemoteError::Io);
+                }
+                let upload = state
+                    .uploads
+                    .get_mut(&request.upload_id)
+                    .ok_or(RemoteError::Missing)?;
+                assert_eq!(upload.key, request.key, "part uploaded to the wrong key");
+                upload.parts.insert(request.part_number, request.body);
+                Ok(format!("\"part-{}\"", request.part_number))
+            })();
+            Box::pin(std::future::ready(result))
         }
 
-        fn complete_upload(&self, request: CompleteUploadRequest) -> Result<(), RemoteError> {
+        fn complete_upload<'a>(&'a self, request: CompleteUploadRequest) -> OpsFuture<'a, ()> {
             let mut state = self.state();
             state.mutations += 1;
             state.completed += 1;
-            let upload = state
-                .uploads
-                .get(&request.upload_id)
-                .ok_or(RemoteError::Missing)?
-                .clone();
-            state.check(&request.key, &request.precondition)?;
-            assert_eq!(
-                request
-                    .parts
-                    .iter()
-                    .map(|part| part.part_number)
-                    .collect::<Vec<_>>(),
-                (1..=request.parts.len() as i32).collect::<Vec<_>>(),
-                "parts must be completed in contiguous ascending order"
-            );
-            let mut body = Vec::new();
-            for part in &request.parts {
-                body.extend_from_slice(upload.parts.get(&part.part_number).ok_or(RemoteError::Io)?);
-            }
-            state.uploads.remove(&request.upload_id);
-            state.store(request.key, body);
-            Ok(())
+            let result = (|| {
+                let upload = state
+                    .uploads
+                    .get(&request.upload_id)
+                    .ok_or(RemoteError::Missing)?
+                    .clone();
+                state.check(&request.key, &request.precondition)?;
+                assert_eq!(
+                    request
+                        .parts
+                        .iter()
+                        .map(|part| part.part_number)
+                        .collect::<Vec<_>>(),
+                    (1..=request.parts.len() as i32).collect::<Vec<_>>(),
+                    "parts must be completed in contiguous ascending order"
+                );
+                let mut body = Vec::new();
+                for part in &request.parts {
+                    body.extend_from_slice(
+                        upload.parts.get(&part.part_number).ok_or(RemoteError::Io)?,
+                    );
+                }
+                state.uploads.remove(&request.upload_id);
+                state.store(request.key, body);
+                Ok(())
+            })();
+            Box::pin(std::future::ready(result))
         }
 
-        fn abort_upload(&self, request: AbortUploadRequest) -> Result<(), RemoteError> {
+        fn abort_upload<'a>(&'a self, request: AbortUploadRequest) -> OpsFuture<'a, ()> {
             let mut state = self.state();
             state.mutations += 1;
             state.aborted.push(request.upload_id.clone());
-            state
+            let result = state
                 .uploads
                 .remove(&request.upload_id)
                 .ok_or(RemoteError::Missing)
-                .map(|_| ())
+                .map(|_| ());
+            Box::pin(std::future::ready(result))
         }
     }
 
     struct BridgedOps;
 
     impl S3Ops for BridgedOps {
-        fn head(&self, request: HeadRequest) -> Result<HeadResult, RemoteError> {
-            run_sdk(async move {
+        fn head<'a>(&'a self, request: HeadRequest) -> OpsFuture<'a, HeadResult> {
+            Box::pin(async move {
+                tokio::task::yield_now().await;
                 if request.key == "file" {
                     Ok(HeadResult {
                         len: 8,
@@ -2311,12 +2721,16 @@ mod tests {
             })
         }
 
-        fn list(&self, _request: ListRequest) -> Result<ListResult, RemoteError> {
-            run_sdk(async { Ok(empty_list()) })
+        fn list<'a>(&'a self, _request: ListRequest) -> OpsFuture<'a, ListResult> {
+            Box::pin(async {
+                tokio::task::yield_now().await;
+                Ok(empty_list())
+            })
         }
 
-        fn get(&self, request: GetRequest) -> Result<GetResult, RemoteError> {
-            run_sdk(async move {
+        fn get<'a>(&'a self, request: GetRequest) -> OpsFuture<'a, GetResult> {
+            Box::pin(async move {
+                tokio::task::yield_now().await;
                 if request.key != "file" || request.if_match != "etag" {
                     return Err(RemoteError::Precondition);
                 }
@@ -2340,35 +2754,36 @@ mod tests {
             })
         }
 
-        fn put(&self, request: PutRequest) -> Result<(), RemoteError> {
-            run_sdk(async move {
+        fn put<'a>(&'a self, request: PutRequest) -> OpsFuture<'a, ()> {
+            Box::pin(async move {
+                tokio::task::yield_now().await;
                 assert_eq!(request.key, "written");
                 Ok(())
             })
         }
 
-        fn delete(&self, _request: DeleteRequest) -> Result<(), RemoteError> {
-            run_sdk(async { Ok(()) })
+        fn delete<'a>(&'a self, _request: DeleteRequest) -> OpsFuture<'a, ()> {
+            Box::pin(async { Ok(()) })
         }
 
-        fn copy(&self, _request: CopyRequest) -> Result<(), RemoteError> {
-            run_sdk(async { Ok(()) })
+        fn copy<'a>(&'a self, _request: CopyRequest) -> OpsFuture<'a, ()> {
+            Box::pin(async { Ok(()) })
         }
 
-        fn create_upload(&self, _request: CreateUploadRequest) -> Result<String, RemoteError> {
-            run_sdk(async { Ok("upload".to_owned()) })
+        fn create_upload<'a>(&'a self, _request: CreateUploadRequest) -> OpsFuture<'a, String> {
+            Box::pin(async { Ok("upload".to_owned()) })
         }
 
-        fn upload_part(&self, _request: UploadPartRequest) -> Result<String, RemoteError> {
-            run_sdk(async { Ok("\"part\"".to_owned()) })
+        fn upload_part<'a>(&'a self, _request: UploadPartRequest) -> OpsFuture<'a, String> {
+            Box::pin(async { Ok("\"part\"".to_owned()) })
         }
 
-        fn complete_upload(&self, _request: CompleteUploadRequest) -> Result<(), RemoteError> {
-            run_sdk(async { Ok(()) })
+        fn complete_upload<'a>(&'a self, _request: CompleteUploadRequest) -> OpsFuture<'a, ()> {
+            Box::pin(async { Ok(()) })
         }
 
-        fn abort_upload(&self, _request: AbortUploadRequest) -> Result<(), RemoteError> {
-            run_sdk(async { Ok(()) })
+        fn abort_upload<'a>(&'a self, _request: AbortUploadRequest) -> OpsFuture<'a, ()> {
+            Box::pin(async { Ok(()) })
         }
     }
 
@@ -2632,8 +3047,22 @@ mod tests {
         };
         let fake = FakeOps::new(vec![
             Call::List(metadata_request("root/a/"), Ok(dir_page())),
+            Call::Head(
+                HeadRequest {
+                    bucket: "bucket".into(),
+                    key: "root/a".into(),
+                },
+                Err(RemoteError::Missing),
+            ),
             Call::List(list_request("root/a/", None), Ok(dir_page())),
             Call::List(metadata_request("root/a/"), Ok(dir_page())),
+            Call::Head(
+                HeadRequest {
+                    bucket: "bucket".into(),
+                    key: "root/a".into(),
+                },
+                Err(RemoteError::Missing),
+            ),
         ]);
         let vfs = vfs(Arc::clone(&fake), Some("root"));
         assert!(vfs.stat("/a").expect("directory stat").is_dir());
@@ -2658,8 +3087,22 @@ mod tests {
         };
         let fake = FakeOps::new(vec![
             Call::List(metadata_request("root/empty/"), Ok(marker_page())),
+            Call::Head(
+                HeadRequest {
+                    bucket: "bucket".into(),
+                    key: "root/empty".into(),
+                },
+                Err(RemoteError::Missing),
+            ),
             Call::List(list_request("root/empty/", None), Ok(marker_page())),
             Call::List(metadata_request("root/empty/"), Ok(marker_page())),
+            Call::Head(
+                HeadRequest {
+                    bucket: "bucket".into(),
+                    key: "root/empty".into(),
+                },
+                Err(RemoteError::Missing),
+            ),
         ]);
         let vfs = vfs(Arc::clone(&fake), Some("root"));
         assert!(vfs.stat("/empty").expect("marker directory stat").is_dir());
@@ -2697,8 +3140,10 @@ mod tests {
                 }),
             ),
             Call::List(metadata_request("root/a/"), Ok(child_page())),
+            file_head("root/a", 99, "\"e\""),
             Call::List(list_request("root/a/", None), Ok(child_page())),
             Call::List(metadata_request("root/a/"), Ok(child_page())),
+            file_head("root/a", 99, "\"e\""),
         ]);
         let vfs = vfs(Arc::clone(&fake), Some("root"));
         let entries = vfs.readdir("/").expect("root listing");
@@ -2878,8 +3323,7 @@ mod tests {
             S3VfsConfig::read_only(),
         )
         .expect("valid read-only VFS");
-        assert!(!vfs.is_fast());
-        assert!(vfs.stats().is_none());
+        assert!(AsyncVfs::stats(&vfs, &VfsContext::unscoped()).is_none());
         assert_errno(vfs.open("/file", OpenMode::default()), Errno::EINVAL);
         for mode in [
             OpenMode::write_only(),
@@ -2920,8 +3364,24 @@ mod tests {
     #[test]
     fn parent_files_are_enotdir_and_missing_parents_are_enoent() {
         let fake = FakeOps::new(vec![
+            Call::List(metadata_request("file/child/"), Ok(empty_list())),
+            Call::Head(
+                HeadRequest {
+                    bucket: "bucket".into(),
+                    key: "file/child".into(),
+                },
+                Err(RemoteError::Missing),
+            ),
             Call::List(metadata_request("file/"), Ok(empty_list())),
             file_head("file", 1, "e"),
+            Call::List(metadata_request("missing/child/"), Ok(empty_list())),
+            Call::Head(
+                HeadRequest {
+                    bucket: "bucket".into(),
+                    key: "missing/child".into(),
+                },
+                Err(RemoteError::Missing),
+            ),
             Call::List(metadata_request("missing/"), Ok(empty_list())),
             Call::Head(
                 HeadRequest {
@@ -2967,18 +3427,27 @@ mod tests {
     #[test]
     fn metadata_probes_validate_pagination_even_when_a_child_is_found() {
         for token in [None, Some("")] {
-            let fake = FakeOps::new(vec![Call::List(
-                metadata_request("dir/"),
-                Ok(ListResult {
-                    objects: vec![ListedObject {
-                        key: "dir/child".into(),
-                        size: 1,
-                    }],
-                    common_prefixes: vec![],
-                    truncated: true,
-                    next_continuation: token.map(str::to_owned),
-                }),
-            )]);
+            let fake = FakeOps::new(vec![
+                Call::List(
+                    metadata_request("dir/"),
+                    Ok(ListResult {
+                        objects: vec![ListedObject {
+                            key: "dir/child".into(),
+                            size: 1,
+                        }],
+                        common_prefixes: vec![],
+                        truncated: true,
+                        next_continuation: token.map(str::to_owned),
+                    }),
+                ),
+                Call::Head(
+                    HeadRequest {
+                        bucket: "bucket".into(),
+                        key: "dir".into(),
+                    },
+                    Err(RemoteError::Missing),
+                ),
+            ]);
             assert_errno(vfs(Arc::clone(&fake), None).stat("/dir"), Errno::EIO);
             fake.assert_done();
         }
@@ -3042,26 +3511,56 @@ mod tests {
             )
             .expect("valid bridged VFS"),
         );
+        let ctx = VfsContext::unscoped();
         let runtime = tokio::runtime::Runtime::new().expect("test runtime");
         runtime.block_on(async {
-            let handle = vfs
-                .open("/file", OpenMode::read_only())
+            let handle = AsyncVfs::open(vfs.as_ref(), "/file", OpenMode::read_only(), &ctx)
+                .await
                 .expect("open from inside Tokio");
-            let mut buf = [0; 8];
-            assert_eq!(
-                vfs.read_at(handle, 0, &mut buf)
-                    .expect("read from inside Tokio"),
-                8
-            );
+            let (buf, read) = AsyncVfs::read_at(vfs.as_ref(), handle, 0, vec![0; 8], &ctx)
+                .await
+                .expect("read from inside Tokio");
+            assert_eq!(read, 8);
             assert_eq!(&buf, b"contents");
-            vfs.close(handle).expect("close inside Tokio");
+            AsyncVfs::close(vfs.as_ref(), handle, &ctx)
+                .await
+                .expect("close inside Tokio");
 
-            let written = vfs
-                .open("/written", OpenMode::write_only().create().truncate())
-                .expect("open write handle inside Tokio");
-            vfs.write_at(written, 0, b"payload")
+            let written = AsyncVfs::open(
+                vfs.as_ref(),
+                "/written",
+                OpenMode::write_only().create().truncate(),
+                &ctx,
+            )
+            .await
+            .expect("open write handle inside Tokio");
+            AsyncVfs::write_at(vfs.as_ref(), written, 0, b"payload".to_vec(), &ctx)
+                .await
                 .expect("write from inside Tokio");
-            vfs.close(written).expect("write back inside Tokio");
+            AsyncVfs::close(vfs.as_ref(), written, &ctx)
+                .await
+                .expect("write back inside Tokio");
+
+            let mut tasks = tokio::task::JoinSet::new();
+            for _ in 0..8 {
+                let vfs = Arc::clone(&vfs);
+                let ctx = ctx.clone();
+                tasks.spawn(async move {
+                    let handle =
+                        AsyncVfs::open(vfs.as_ref(), "/file", OpenMode::read_only(), &ctx).await?;
+                    let (buf, read) =
+                        AsyncVfs::read_at(vfs.as_ref(), handle, 2, vec![0; 4], &ctx).await?;
+                    AsyncVfs::close(vfs.as_ref(), handle, &ctx).await?;
+                    Ok::<_, VfsError>((read, buf))
+                });
+            }
+            while let Some(res) = tasks.join_next().await {
+                let (read, buf) = res
+                    .expect("task does not panic")
+                    .expect("concurrent read succeeds");
+                assert_eq!(read, 4);
+                assert_eq!(&buf, b"nten");
+            }
         });
 
         let current_thread = tokio::runtime::Builder::new_current_thread()
@@ -3069,64 +3568,22 @@ mod tests {
             .build()
             .expect("current-thread test runtime");
         current_thread.block_on(async {
-            let handle = vfs
-                .open("/file", OpenMode::read_only())
+            let handle = AsyncVfs::open(vfs.as_ref(), "/file", OpenMode::read_only(), &ctx)
+                .await
                 .expect("open from current-thread Tokio");
-            let mut buf = [0; 4];
-            assert_eq!(
-                vfs.read_at(handle, 0, &mut buf)
-                    .expect("read from current-thread Tokio"),
-                4
-            );
-            assert_eq!(&buf, b"cont");
-            vfs.close(handle).expect("close current-thread handle");
-        });
-
-        let threads: Vec<_> = (0..8)
-            .map(|_| {
-                let vfs = Arc::clone(&vfs);
-                thread::spawn(move || {
-                    let handle = vfs.open("/file", OpenMode::read_only())?;
-                    let mut buf = [0; 4];
-                    let read = vfs.read_at(handle, 2, &mut buf)?;
-                    vfs.close(handle)?;
-                    Ok::<_, VfsError>((read, buf))
-                })
-            })
-            .collect();
-        for thread in threads {
-            let (read, buf) = thread
-                .join()
-                .expect("thread does not panic")
-                .expect("concurrent read succeeds");
+            let (buf, read) = AsyncVfs::read_at(vfs.as_ref(), handle, 0, vec![0; 4], &ctx)
+                .await
+                .expect("read from current-thread Tokio");
             assert_eq!(read, 4);
-            assert_eq!(&buf, b"nten");
-        }
-    }
-
-    #[test]
-    fn sdk_worker_panic_closes_channel_as_eio() {
-        assert_eq!(
-            run_sdk(async {
-                panic!("scripted SDK worker panic");
-                #[allow(unreachable_code)]
-                Ok::<(), RemoteError>(())
-            }),
-            Err(RemoteError::Io)
-        );
+            assert_eq!(&buf, b"cont");
+            AsyncVfs::close(vfs.as_ref(), handle, &ctx)
+                .await
+                .expect("close current-thread handle");
+        });
     }
 
     #[test]
     fn mutations_emit_exactly_scoped_and_guarded_requests() {
-        let directory_page = || ListResult {
-            objects: vec![ListedObject {
-                key: "root/dir/file.txt".into(),
-                size: 4,
-            }],
-            common_prefixes: vec![],
-            truncated: false,
-            next_continuation: None,
-        };
         let fake = FakeOps::new(vec![
             // mkdir writes a zero-byte marker only when nothing is there.
             Call::List(metadata_request("root/dir/"), Ok(empty_list())),
@@ -3146,8 +3603,7 @@ mod tests {
                 },
                 Ok(()),
             ),
-            // unlink deletes the pinned revision, then keeps the directory.
-            Call::List(metadata_request("root/dir/"), Ok(directory_page())),
+            // unlink probes the target directly without ancestor Lists, deletes the pinned revision, then keeps the directory.
             Call::List(metadata_request("root/dir/file.txt/"), Ok(empty_list())),
             file_head("root/dir/file.txt", 4, "\"live\""),
             Call::Delete(
@@ -3320,7 +3776,7 @@ mod tests {
             let pools = Pools::new(PoolCapacity::default());
             let sandbox = Sandbox::builder()
                 .clear_mounts()
-                .mount("objects", vfs)
+                .mount_async("objects", vfs)
                 .cwd("/objects")
                 .pools(Arc::clone(&pools))
                 .build();
@@ -3387,7 +3843,7 @@ mod tests {
             let handle = vfs.open("/wide/d0000/file", OpenMode::read_only()).unwrap();
             vfs.close(handle).unwrap();
             let state = bucket.state();
-            assert_eq!(state.lists.len(), 11);
+            assert_eq!(state.lists.len(), 7);
             assert!(
                 state
                     .lists
@@ -3516,8 +3972,13 @@ mod tests {
         let edit = vfs
             .open("/big.bin", OpenMode::read_write())
             .expect("open succeeds without downloading");
-        assert_errno(vfs.read_at(edit, 0, &mut [0; 8]), Errno::EFBIG);
+        // Unwritten r+ reads stream via ranged GET without downloading the whole object.
+        let mut buf = [0; 8];
+        assert_eq!(vfs.read_at(edit, 0, &mut buf).expect("ranged read"), 8);
+        assert_eq!(&buf, b"xxxxxxxx");
+        assert_eq!(bucket.state().gets, 1);
         assert_errno(vfs.write_at(edit, 0, b"x"), Errno::EFBIG);
+        assert_errno(vfs.truncate(edit, 0), Errno::EFBIG);
         vfs.close(edit).expect("close a handle that never staged");
         assert_eq!(
             bucket.body("big.bin").map(|body| body.len()),
@@ -3588,24 +4049,39 @@ mod tests {
         );
     }
 
-    #[test]
-    fn rewriting_flushed_bytes_reports_efbig_and_aborts_the_upload() {
+    #[tokio::test]
+    async fn rewriting_flushed_bytes_reports_efbig_and_aborts_the_upload() {
         let bucket = FakeBucket::new();
         let mut vfs = bucket_vfs(&bucket, None);
         vfs.part_size = 8;
+        let ctx = VfsContext::unscoped();
 
-        let handle = vfs
-            .open("/stream.bin", OpenMode::write_only().create().truncate())
-            .expect("open stream");
-        vfs.write_at(handle, 0, &[b'a'; 24]).expect("flush parts");
-        assert_errno(vfs.write_at(handle, 0, b"z"), Errno::EFBIG);
-        assert_errno(vfs.truncate(handle, 4), Errno::EFBIG);
+        let handle = AsyncVfs::open(
+            &vfs,
+            "/stream.bin",
+            OpenMode::write_only().create().truncate(),
+            &ctx,
+        )
+        .await
+        .expect("open stream");
+        AsyncVfs::write_at(&vfs, handle, 0, vec![b'a'; 24], &ctx)
+            .await
+            .expect("flush parts");
+        assert_errno(
+            AsyncVfs::write_at(&vfs, handle, 0, b"z".to_vec(), &ctx).await,
+            Errno::EFBIG,
+        );
+        assert_errno(
+            AsyncVfs::truncate(&vfs, handle, 4, &ctx).await,
+            Errno::EFBIG,
+        );
 
         drop(vfs);
+        tokio::task::yield_now().await;
         assert_eq!(
             bucket.aborted().len(),
             1,
-            "dropping the VFS aborts the pending upload"
+            "dropping the VFS asynchronously aborts the pending upload"
         );
         assert_eq!(bucket.open_uploads(), 0);
         assert!(bucket.body("stream.bin").is_none());
@@ -3911,7 +4387,7 @@ mod tests {
         let bucket = FakeBucket::new();
         let sandbox = Sandbox::builder()
             .clear_mounts()
-            .mount("objects", bucket_vfs(&bucket, None))
+            .mount_async("objects", bucket_vfs(&bucket, None))
             .cwd("/objects")
             .command("abc", |mut ctx| async move {
                 ctx.stdout.write_all(b"A").await.expect("stdout A");
@@ -3947,7 +4423,7 @@ mod tests {
         vfs.part_size = 8;
         let sandbox = Sandbox::builder()
             .clear_mounts()
-            .mount("objects", vfs)
+            .mount_async("objects", vfs)
             .cwd("/objects")
             .command("payload", |mut ctx| async move {
                 ctx.stdout
@@ -4027,14 +4503,185 @@ mod tests {
             .expect("writer resolves the handle");
         vfs.abort(handle).expect("abort wins the race to the lock");
 
-        assert_errno(vfs.write_resolved(&resolved, 0, &[b'x'; 24]), Errno::EBADF);
+        let ctx = VfsContext::unscoped();
+        assert_errno(
+            block_on(vfs.write_resolved(&resolved, 0, &[b'x'; 24], &ctx)),
+            Errno::EBADF,
+        );
         assert_eq!(
             bucket.open_uploads(),
             0,
             "a released handle must not open an upload"
         );
-        assert_errno(vfs.read_resolved(&resolved, 0, &mut [0; 8]), Errno::EBADF);
-        assert_errno(vfs.truncate_resolved(&resolved, 0), Errno::EINVAL);
+        assert_errno(
+            block_on(vfs.read_resolved(&resolved, 0, &mut [0; 8], &ctx)),
+            Errno::EBADF,
+        );
+        assert_errno(
+            block_on(vfs.truncate_resolved(&resolved, 0, &ctx)),
+            Errno::EBADF,
+        );
+    }
+
+    #[tokio::test]
+    async fn deep_existing_paths_resolve_in_one_round_trip() {
+        let bucket = FakeBucket::new();
+        bucket.seed("a/b/c/d/file.txt", b"hello");
+        let vfs = bucket_vfs(&bucket, None);
+        let ctx = VfsContext::unscoped();
+
+        bucket.state().lists.clear();
+        bucket.state().heads = 0;
+        let meta = AsyncVfs::stat(&vfs, "/a/b/c/d/file.txt", &ctx)
+            .await
+            .expect("stat deep file");
+        assert!(meta.is_file());
+        assert_eq!(meta.len, 5);
+        assert_eq!(
+            bucket.state().lists.len(),
+            1,
+            "stat of existing depth-5 file must issue zero ancestor Lists"
+        );
+        assert_eq!(bucket.state().heads, 1);
+
+        bucket.state().lists.clear();
+        bucket.state().heads = 0;
+        let entries = AsyncVfs::readdir(&vfs, "/a/b/c/d", &ctx)
+            .await
+            .expect("readdir deep dir");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(
+            bucket.state().lists.len(),
+            1,
+            "readdir of existing depth-4 dir must issue 1 List and zero ancestor probes"
+        );
+        assert_eq!(bucket.state().heads, 0);
+
+        bucket.state().lists.clear();
+        bucket.state().heads = 0;
+        let handle = AsyncVfs::open(&vfs, "/a/b/c/d/file.txt", OpenMode::read_only(), &ctx)
+            .await
+            .expect("open deep file");
+        assert_eq!(bucket.state().lists.len(), 1);
+        assert_eq!(bucket.state().heads, 1);
+        AsyncVfs::close(&vfs, handle, &ctx).await.expect("close");
+    }
+
+    #[tokio::test]
+    async fn in_flight_s3_request_cancels_on_context_cancellation() {
+        use crate::sandbox::{Limits, Sandbox};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
+        struct HangingOps {
+            dropped: Arc<AtomicBool>,
+        }
+        struct DropFlag(Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        impl S3Ops for HangingOps {
+            fn head<'a>(&'a self, _request: HeadRequest) -> OpsFuture<'a, HeadResult> {
+                let dropped = Arc::clone(&self.dropped);
+                Box::pin(async move {
+                    let _flag = DropFlag(dropped);
+                    std::future::pending().await
+                })
+            }
+            fn list<'a>(&'a self, _request: ListRequest) -> OpsFuture<'a, ListResult> {
+                let dropped = Arc::clone(&self.dropped);
+                Box::pin(async move {
+                    let _flag = DropFlag(dropped);
+                    std::future::pending().await
+                })
+            }
+            fn get<'a>(&'a self, _: GetRequest) -> OpsFuture<'a, GetResult> {
+                Box::pin(std::future::pending())
+            }
+            fn put<'a>(&'a self, _: PutRequest) -> OpsFuture<'a, ()> {
+                Box::pin(std::future::pending())
+            }
+            fn delete<'a>(&'a self, _: DeleteRequest) -> OpsFuture<'a, ()> {
+                Box::pin(std::future::pending())
+            }
+            fn copy<'a>(&'a self, _: CopyRequest) -> OpsFuture<'a, ()> {
+                Box::pin(std::future::pending())
+            }
+            fn create_upload<'a>(&'a self, _: CreateUploadRequest) -> OpsFuture<'a, String> {
+                Box::pin(std::future::pending())
+            }
+            fn upload_part<'a>(&'a self, _: UploadPartRequest) -> OpsFuture<'a, String> {
+                Box::pin(std::future::pending())
+            }
+            fn complete_upload<'a>(&'a self, _: CompleteUploadRequest) -> OpsFuture<'a, ()> {
+                Box::pin(std::future::pending())
+            }
+            fn abort_upload<'a>(&'a self, _: AbortUploadRequest) -> OpsFuture<'a, ()> {
+                Box::pin(std::future::pending())
+            }
+        }
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        let vfs = S3Vfs::with_ops(
+            Arc::new(HangingOps {
+                dropped: Arc::clone(&dropped),
+            }),
+            "bucket".into(),
+            None,
+            S3VfsConfig::default(),
+        )
+        .expect("valid vfs");
+        let limits = Limits {
+            wall_time: Duration::from_millis(50),
+            ..Limits::default()
+        };
+        let sandbox = Sandbox::builder()
+            .clear_mounts()
+            .mount_async("s3", vfs)
+            .limits(limits)
+            .build();
+        let res = sandbox.exec("cat /s3/file.txt").await;
+        assert_eq!(res.exit_code, 124);
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "in-flight S3 future must be dropped on cancellation"
+        );
+    }
+
+    #[test]
+    fn stream_size_and_directory_rename_key_limits_fail_with_efbig() {
+        let bucket = FakeBucket::new();
+        let mut vfs = configured_bucket_vfs(
+            &bucket,
+            None,
+            S3VfsConfig {
+                max_stream_bytes: 32,
+                max_directory_rename_keys: 2,
+                ..S3VfsConfig::default()
+            },
+        );
+        vfs.part_size = 8;
+
+        let handle = vfs
+            .open("/sparse.bin", OpenMode::write_only().create().truncate())
+            .expect("open stream");
+        assert_errno(vfs.write_at(handle, 1024, b"x"), Errno::EFBIG);
+        assert_errno(vfs.truncate(handle, 1024), Errno::EFBIG);
+        assert_eq!(bucket.open_uploads(), 0);
+        vfs.abort(handle).expect("abort");
+
+        for i in 0..3 {
+            bucket.seed(&format!("dir/f{i}.txt"), b"v");
+        }
+        let mutations_before = bucket.state().mutations;
+        assert_errno(vfs.rename("/dir", "/moved"), Errno::EFBIG);
+        assert_eq!(
+            bucket.state().mutations,
+            mutations_before,
+            "oversized directory rename must fail before copying any key"
+        );
     }
 
     #[tokio::test]
@@ -4053,7 +4700,7 @@ mod tests {
             let notify = Arc::clone(&staged);
             let sandbox = Sandbox::builder()
                 .clear_mounts()
-                .mount_arc("objects", Arc::clone(&vfs) as Arc<dyn Vfs>)
+                .mount_async_arc("objects", Arc::clone(&vfs) as Arc<dyn AsyncVfs>)
                 .cwd("/objects")
                 .limits(Limits {
                     wall_time: Duration::from_millis(500),

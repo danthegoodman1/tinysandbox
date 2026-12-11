@@ -3,10 +3,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io;
-use std::os::fd::AsFd;
+use std::ops::Deref;
+use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use rustix::fs::{AtFlags, Dir, Mode, OFlags, mkdirat, openat, renameat, statat, unlinkat};
 
@@ -142,13 +143,18 @@ impl LocalVfs {
     /// Opens each ancestor relative to its already-open parent. Each syscall
     /// receives one normalized component and refuses symlinks; namespace
     /// replacement cannot redirect a later operation through a checked path.
-    fn resolve(&self, path: &str) -> VfsResult<Resolved> {
+    fn resolve<'a>(&'a self, path: &'a str) -> VfsResult<Resolved<'a>> {
         let components = normalize_path(path)?;
-        let mut parent = self.root_dir.try_clone().map_err(|err| io_error(&err))?;
-        for component in components.iter().take(components.len().saturating_sub(1)) {
-            parent = open_directory(&parent, component)?;
-        }
-        let name = components.last().cloned().unwrap_or_else(|| ".".into());
+        let parent = if components.len() <= 1 {
+            DirRef::Borrowed(&self.root_dir)
+        } else {
+            let mut dir = open_directory(&self.root_dir, components[0])?;
+            for &component in &components[1..components.len() - 1] {
+                dir = open_directory(&dir, component)?;
+            }
+            DirRef::Owned(dir)
+        };
+        let name = components.last().copied().unwrap_or(".");
         Ok(Resolved {
             parent,
             name,
@@ -193,15 +199,13 @@ impl Vfs for LocalVfs {
 
     fn stat(&self, path: &str) -> VfsResult<Metadata> {
         let resolved = self.resolve(path)?;
-        let _guard = self.state();
         let meta = resolved.lookup()?.ok_or(VfsError::new(Errno::ENOENT))?;
         metadata_from(&meta).ok_or(VfsError::new(Errno::ENOENT))
     }
 
     fn readdir(&self, path: &str) -> VfsResult<Vec<DirEntry>> {
         let resolved = self.resolve(path)?;
-        let _guard = self.state();
-        let dir = open_directory(&resolved.parent, &resolved.name)?;
+        let dir = open_directory(&resolved.parent, resolved.name)?;
         let mut entries = Vec::new();
         for entry in Dir::read_from(&dir).map_err(os_error)? {
             let entry = entry.map_err(os_error)?;
@@ -238,7 +242,7 @@ impl Vfs for LocalVfs {
         }
         self.ensure_entry_slot(&state)?;
 
-        mkdirat(&resolved.parent, &resolved.name, Mode::from_raw_mode(0o777)).map_err(os_error)?;
+        mkdirat(&resolved.parent, resolved.name, Mode::from_raw_mode(0o777)).map_err(os_error)?;
         state.file_count += 1;
         Ok(())
     }
@@ -277,7 +281,7 @@ impl Vfs for LocalVfs {
             && to_resolved.components.len() > from_resolved.components.len()
         {
             let allowance = MAX_PATH_DEPTH.saturating_sub(to_resolved.components.len());
-            let source = open_directory(&from_resolved.parent, &from_resolved.name)?;
+            let source = open_directory(&from_resolved.parent, from_resolved.name)?;
             if subtree_deeper_than(&source, allowance).map_err(|err| io_error(&err))? {
                 return Err(VfsError::new(Errno::EINVAL));
             }
@@ -286,9 +290,9 @@ impl Vfs for LocalVfs {
         let target = to_resolved.lookup()?;
         renameat(
             &from_resolved.parent,
-            &from_resolved.name,
+            from_resolved.name,
             &to_resolved.parent,
-            &to_resolved.name,
+            to_resolved.name,
         )
         .map_err(|err| {
             // POSIX allows either code when the target directory is non-empty.
@@ -324,7 +328,7 @@ impl Vfs for LocalVfs {
             EntryKind::Other => return Err(VfsError::new(Errno::ENOENT)),
         }
 
-        unlinkat(&resolved.parent, &resolved.name, AtFlags::empty()).map_err(os_error)?;
+        unlinkat(&resolved.parent, resolved.name, AtFlags::empty()).map_err(os_error)?;
         release_entry(&mut state, meta.key, meta.len);
         Ok(())
     }
@@ -342,7 +346,7 @@ impl Vfs for LocalVfs {
             Some(EntryKind::Other) | None => return Err(VfsError::new(Errno::ENOENT)),
         }
 
-        unlinkat(&resolved.parent, &resolved.name, AtFlags::REMOVEDIR).map_err(|err| {
+        unlinkat(&resolved.parent, resolved.name, AtFlags::REMOVEDIR).map_err(|err| {
             // POSIX allows either code when the directory is non-empty.
             let err = os_error(err);
             if err.errno() == Errno::EEXIST {
@@ -392,7 +396,7 @@ impl Vfs for LocalVfs {
         let file = File::from(
             openat(
                 &resolved.parent,
-                &resolved.name,
+                resolved.name,
                 flags,
                 Mode::from_raw_mode(0o666),
             )
@@ -422,7 +426,7 @@ impl Vfs for LocalVfs {
         state.handles.insert(
             handle,
             HandleState {
-                file,
+                file: Arc::new(file),
                 key: file_key(&meta),
                 readable: mode.read,
                 writable: mode.write,
@@ -433,21 +437,24 @@ impl Vfs for LocalVfs {
     }
 
     fn read_at(&self, handle: FileHandle, offset: u64, buf: &mut [u8]) -> VfsResult<usize> {
-        let state = self.state();
-        let handle = state
-            .handles
-            .get(&handle)
-            .ok_or(VfsError::new(Errno::EBADF))?;
-        if !handle.readable {
-            return Err(VfsError::new(Errno::EBADF));
-        }
+        let file = {
+            let state = self.state();
+            let handle = state
+                .handles
+                .get(&handle)
+                .ok_or(VfsError::new(Errno::EBADF))?;
+            if !handle.readable {
+                return Err(VfsError::new(Errno::EBADF));
+            }
+            Arc::clone(&handle.file)
+        };
 
         let mut total = 0;
         while total < buf.len() {
             let position = offset
                 .checked_add(total as u64)
                 .ok_or(VfsError::new(Errno::EINVAL))?;
-            match handle.file.read_at(&mut buf[total..], position) {
+            match file.read_at(&mut buf[total..], position) {
                 Ok(0) => break,
                 Ok(read) => total += read,
                 Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
@@ -554,7 +561,7 @@ struct State {
 
 #[derive(Debug)]
 struct HandleState {
-    file: File,
+    file: Arc<File>,
     key: FileKey,
     readable: bool,
     writable: bool,
@@ -577,21 +584,43 @@ enum EntryKind {
     Other,
 }
 
-/// The only namespace reference passed to mutations: an owned parent and a
-/// single entry name. Neither a host pathname nor a symlink is resolved again.
-struct Resolved {
-    parent: File,
-    name: String,
-    components: Vec<String>,
+enum DirRef<'a> {
+    Borrowed(&'a File),
+    Owned(File),
 }
 
-impl Resolved {
+impl Deref for DirRef<'_> {
+    type Target = File;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Borrowed(file) => file,
+            Self::Owned(file) => file,
+        }
+    }
+}
+
+impl AsFd for DirRef<'_> {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        (**self).as_fd()
+    }
+}
+
+/// The only namespace reference passed to mutations: a parent directory fd and
+/// a single entry name. Neither a host pathname nor a symlink is resolved again.
+struct Resolved<'a> {
+    parent: DirRef<'a>,
+    name: &'a str,
+    components: Vec<&'a str>,
+}
+
+impl Resolved<'_> {
     fn is_root(&self) -> bool {
         self.components.is_empty()
     }
 
     fn lookup(&self) -> VfsResult<Option<EntryMetadata>> {
-        lookup(&self.parent, &self.name)
+        lookup(&self.parent, self.name)
     }
 }
 

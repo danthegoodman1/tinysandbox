@@ -122,7 +122,13 @@ impl InMemoryVfs {
         if new_len < old_len && Arc::strong_count(&file.data) > 1 {
             file.data = Arc::new(file.data[..new_len].to_vec());
         } else {
-            Arc::make_mut(&mut file.data).resize(new_len, 0);
+            let data = Arc::make_mut(&mut file.data);
+            data.resize(new_len, 0);
+            if new_len < old_len
+                && (new_len == 0 || data.capacity() > new_len.saturating_mul(2).max(4096))
+            {
+                data.shrink_to_fit();
+            }
         }
         state.used_bytes = used_bytes;
         Ok(())
@@ -633,29 +639,14 @@ fn node_kind(node: &Node) -> NodeKind {
     }
 }
 
-fn get_node<'a>(root: &'a Node, path: &[String]) -> VfsResult<&'a Node> {
-    let mut current = root;
-
-    for component in path {
-        current = match current {
-            Node::File(_) => return Err(VfsError::new(Errno::ENOTDIR)),
-            Node::Directory(entries) => {
-                entries.get(component).ok_or(VfsError::new(Errno::ENOENT))?
-            }
-        };
-    }
-
-    Ok(current)
-}
-
-fn get_node_mut<'a>(root: &'a mut Node, path: &[String]) -> VfsResult<&'a mut Node> {
+fn get_node<'a>(root: &'a Node, path: &[&str]) -> VfsResult<&'a Node> {
     let mut current = root;
 
     for component in path {
         current = match current {
             Node::File(_) => return Err(VfsError::new(Errno::ENOTDIR)),
             Node::Directory(entries) => entries
-                .get_mut(component)
+                .get(*component)
                 .ok_or(VfsError::new(Errno::ENOENT))?,
         };
     }
@@ -663,11 +654,26 @@ fn get_node_mut<'a>(root: &'a mut Node, path: &[String]) -> VfsResult<&'a mut No
     Ok(current)
 }
 
-fn parent_dir_mut<'a>(
+fn get_node_mut<'a>(root: &'a mut Node, path: &[&str]) -> VfsResult<&'a mut Node> {
+    let mut current = root;
+
+    for component in path {
+        current = match current {
+            Node::File(_) => return Err(VfsError::new(Errno::ENOTDIR)),
+            Node::Directory(entries) => entries
+                .get_mut(*component)
+                .ok_or(VfsError::new(Errno::ENOENT))?,
+        };
+    }
+
+    Ok(current)
+}
+
+fn parent_dir_mut<'a, 'p>(
     root: &'a mut Node,
-    path: &'a [String],
-) -> VfsResult<(&'a mut Directory, &'a str)> {
-    let Some((name, parent_path)) = path.split_last() else {
+    path: &[&'p str],
+) -> VfsResult<(&'a mut Directory, &'p str)> {
+    let Some((&name, parent_path)) = path.split_last() else {
         return Err(VfsError::new(Errno::EINVAL));
     };
 
@@ -677,7 +683,7 @@ fn parent_dir_mut<'a>(
     }
 }
 
-fn ensure_parent_is_dir(root: &Node, path: &[String]) -> VfsResult<()> {
+fn ensure_parent_is_dir(root: &Node, path: &[&str]) -> VfsResult<()> {
     let Some((_name, parent_path)) = path.split_last() else {
         return Err(VfsError::new(Errno::EINVAL));
     };
@@ -799,7 +805,7 @@ fn release_file_if_unreferenced(state: &mut State, inode: Inode) -> VfsResult<()
     Ok(())
 }
 
-fn has_prefix(path: &[String], prefix: &[String]) -> bool {
+fn has_prefix(path: &[&str], prefix: &[&str]) -> bool {
     path.len() >= prefix.len() && path[..prefix.len()] == *prefix
 }
 
@@ -921,6 +927,33 @@ mod tests {
         assert_eq!(&live_data[..], b"abc");
         assert_eq!(&snapshot_data[..], b"abcdef");
         vfs.close(handle).expect("close handle");
+    }
+
+    #[test]
+    fn truncating_reclaims_backing_vec_capacity() {
+        let vfs = InMemoryVfs::new(VfsQuota {
+            max_files: 16,
+            max_bytes: 512 * 1024,
+            max_file_size: 256 * 1024,
+        });
+        let payload = vec![b'x'; 256 * 1024];
+        let handle = vfs
+            .open("/file", OpenMode::read_write().create_new())
+            .expect("open");
+        for _ in 0..8 {
+            vfs.write_at(handle, 0, &payload).expect("write");
+            vfs.truncate(handle, 0).expect("truncate to zero");
+            assert_eq!(only_file_data(&vfs).capacity(), 0);
+        }
+
+        vfs.write_at(handle, 0, &payload).expect("write again");
+        vfs.truncate(handle, 64).expect("truncate to 64");
+        assert!(
+            only_file_data(&vfs).capacity() <= 4096,
+            "expected capacity <= 4096 after shrink, got {}",
+            only_file_data(&vfs).capacity()
+        );
+        vfs.close(handle).expect("close");
     }
 
     fn only_file_data(vfs: &InMemoryVfs) -> Arc<Vec<u8>> {

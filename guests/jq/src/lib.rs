@@ -8,9 +8,8 @@ mod evaluator;
 #[path = "../../../src/sandbox/jq_protocol.rs"]
 mod protocol;
 use evaluator::{self as jq, JqError};
-use protocol::{JqInputSource, JqOptions};
+use protocol::{JqInputSource, JqOptions, validate_jq_json_nesting};
 
-const MAX_JQ_JSON_NESTING: usize = 1024;
 struct JqRunDone {
     exit_code: i32,
     stderr: Vec<u8>,
@@ -38,50 +37,15 @@ fn is_broken_pipe(err: &io::Error) -> bool {
     err.kind() == io::ErrorKind::BrokenPipe
 }
 
-fn validate_jq_json_nesting(data: &[u8]) -> Result<(), String> {
-    let mut depth = 0usize;
-    let mut in_string = false;
-    let mut escaped = false;
-    let mut in_comment = false;
-
-    for &byte in data {
-        if in_comment {
-            if byte == b'\n' {
-                in_comment = false;
-            }
-            continue;
-        }
-
-        if in_string {
-            if escaped {
-                escaped = false;
-                continue;
-            }
-            match byte {
-                b'\\' => escaped = true,
-                b'"' => in_string = false,
-                _ => {}
-            }
-            continue;
-        }
-
-        match byte {
-            b'"' => in_string = true,
-            b'#' => in_comment = true,
-            b'[' | b'{' => {
-                depth += 1;
-                if depth > MAX_JQ_JSON_NESTING {
-                    return Err(format!(
-                        "JSON nesting exceeds maximum depth {MAX_JQ_JSON_NESTING}"
-                    ));
-                }
-            }
-            b']' | b'}' => depth = depth.saturating_sub(1),
-            _ => {}
-        }
+fn jq_output_error(err: io::Error) -> JqRunDone {
+    JqRunDone {
+        exit_code: if is_broken_pipe(&err) { 1 } else { 5 },
+        stderr: if is_broken_pipe(&err) {
+            Vec::new()
+        } else {
+            format!("jq: output error: {err}\n").into_bytes()
+        },
     }
-
-    Ok(())
 }
 
 fn run_program(
@@ -143,7 +107,10 @@ fn run_program(
                 for value in jaq_json::read::parse_many(&source.data) {
                     let value = match value {
                         Ok(value) => value,
-                        Err(err) => return jq_parse_error_outcome(&source.path, err),
+                        Err(err) => {
+                            let _ = io::Write::flush(out);
+                            return jq_parse_error_outcome(&source.path, err);
+                        }
                     };
                     if let Err(done) =
                         run_jq_input_value(&program, value, &vars, options, out, &mut last_output)
@@ -153,6 +120,10 @@ fn run_program(
                 }
             }
         }
+    }
+
+    if let Err(err) = io::Write::flush(out) {
+        return jq_output_error(err);
     }
 
     JqRunDone {
@@ -170,18 +141,22 @@ fn run_jq_input_value(
     last_output: &mut Option<bool>,
 ) -> Result<(), JqRunDone> {
     for value in program.output_iter(input, vars) {
-        let value = value.map_err(jq_error_outcome)?;
+        let value = match value {
+            Ok(value) => value,
+            Err(err) => {
+                let _ = io::Write::flush(out);
+                return Err(jq_error_outcome(err));
+            }
+        };
+        let is_first = last_output.is_none();
         *last_output = Some(jq_truthy(&value));
-        write_jq_value(out, &value, options)
-            .and_then(|()| io::Write::flush(out))
-            .map_err(|err| JqRunDone {
-                exit_code: if is_broken_pipe(&err) { 1 } else { 5 },
-                stderr: if is_broken_pipe(&err) {
-                    Vec::new()
-                } else {
-                    format!("jq: output error: {err}\n").into_bytes()
-                },
-            })?;
+        write_jq_value(out, &value, options).map_err(jq_output_error)?;
+        // Flush the very first value so downstream readers and cancellation
+        // tests observe progress immediately, then let BufWriter batch
+        // intermediate values into 64 KiB hostcalls until EOF.
+        if is_first {
+            io::Write::flush(out).map_err(jq_output_error)?;
+        }
     }
     Ok(())
 }

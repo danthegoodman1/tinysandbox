@@ -244,7 +244,7 @@ export interface CommandOutput {
   stderr?: Buffer | Uint8Array | string
 }
 
-/** Host function bound into the JavaScript global scope, called synchronously as name(args). */
+/** Host function bound into the JavaScript global scope, invoked asynchronously as await name(args). */
 export type JsGlobal = (args: unknown, context: HostContext) => Promise<JsonValue> | JsonValue
 
 export type JsonValue =

@@ -2,7 +2,7 @@ use super::{Errno, VfsError, VfsResult};
 
 pub(crate) const MAX_PATH_DEPTH: usize = 256;
 
-pub(crate) fn normalize_path(path: &str) -> VfsResult<Vec<String>> {
+pub(crate) fn normalize_path(path: &str) -> VfsResult<Vec<&str>> {
     if path.is_empty() || !path.starts_with('/') || path.contains('\0') {
         return Err(VfsError::new(Errno::EINVAL));
     }
@@ -19,7 +19,7 @@ pub(crate) fn normalize_path(path: &str) -> VfsResult<Vec<String>> {
                 if components.len() >= MAX_PATH_DEPTH {
                     return Err(VfsError::new(Errno::EINVAL));
                 }
-                components.push(name.to_owned());
+                components.push(name);
             }
         }
     }
@@ -48,7 +48,7 @@ mod tests {
         );
         assert_eq!(
             normalize_path("/..").expect("root parent is root"),
-            Vec::<String>::new()
+            Vec::<&str>::new()
         );
     }
 
