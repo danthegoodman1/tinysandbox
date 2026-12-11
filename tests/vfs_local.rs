@@ -489,3 +489,44 @@ fn renaming_a_subtree_deeper_cannot_strand_entries_past_the_depth_limit() {
     LocalVfs::new(&root).expect("root remains reopenable after a rejected rename");
     let _ = std::fs::remove_dir_all(&parent);
 }
+
+#[test]
+fn concurrent_reads_and_stats_run_without_serializing_on_handle_lock() {
+    use std::sync::{Arc, Barrier};
+    use std::thread;
+
+    let (parent, root) = scratch_dirs("concurrent-reads");
+    let vfs = Arc::new(LocalVfs::new(&root).expect("open local vfs"));
+    let payload: Vec<u8> = (0..128 * 1024).map(|i| (i % 251) as u8).collect();
+    write_file(&vfs, "/blob.bin", &payload).expect("seed blob");
+    let handle = vfs.open("/blob.bin", OpenMode::read_only()).expect("open");
+
+    let barrier = Arc::new(Barrier::new(4));
+    let threads: Vec<_> = (0..4)
+        .map(|worker| {
+            let vfs = Arc::clone(&vfs);
+            let barrier = Arc::clone(&barrier);
+            let expected = payload.clone();
+            thread::spawn(move || {
+                barrier.wait();
+                let mut buf = vec![0; 4096];
+                for iter in 0..32 {
+                    let offset = ((worker * 32 + iter) * 512) % (expected.len() - buf.len());
+                    let n = vfs.read_at(handle, offset as u64, &mut buf).expect("read");
+                    assert_eq!(n, buf.len());
+                    assert_eq!(&buf[..], &expected[offset..offset + n]);
+                    assert_eq!(
+                        vfs.stat("/blob.bin").expect("stat").len,
+                        expected.len() as u64
+                    );
+                }
+            })
+        })
+        .collect();
+    for t in threads {
+        t.join().expect("reader thread succeeds");
+    }
+    vfs.close(handle).expect("close");
+    drop(vfs);
+    let _ = std::fs::remove_dir_all(&parent);
+}

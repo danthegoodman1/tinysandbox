@@ -3,10 +3,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io;
-use std::os::fd::AsFd;
+use std::ops::Deref;
+use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use rustix::fs::{AtFlags, Dir, Mode, OFlags, mkdirat, openat, renameat, statat, unlinkat};
 
@@ -142,12 +143,17 @@ impl LocalVfs {
     /// Opens each ancestor relative to its already-open parent. Each syscall
     /// receives one normalized component and refuses symlinks; namespace
     /// replacement cannot redirect a later operation through a checked path.
-    fn resolve(&self, path: &str) -> VfsResult<Resolved> {
+    fn resolve(&self, path: &str) -> VfsResult<Resolved<'_>> {
         let components = normalize_path(path)?;
-        let mut parent = self.root_dir.try_clone().map_err(|err| io_error(&err))?;
-        for component in components.iter().take(components.len().saturating_sub(1)) {
-            parent = open_directory(&parent, component)?;
-        }
+        let parent = if components.len() <= 1 {
+            DirRef::Borrowed(&self.root_dir)
+        } else {
+            let mut dir = open_directory(&self.root_dir, &components[0])?;
+            for component in &components[1..components.len() - 1] {
+                dir = open_directory(&dir, component)?;
+            }
+            DirRef::Owned(dir)
+        };
         let name = components.last().cloned().unwrap_or_else(|| ".".into());
         Ok(Resolved {
             parent,
@@ -193,14 +199,12 @@ impl Vfs for LocalVfs {
 
     fn stat(&self, path: &str) -> VfsResult<Metadata> {
         let resolved = self.resolve(path)?;
-        let _guard = self.state();
         let meta = resolved.lookup()?.ok_or(VfsError::new(Errno::ENOENT))?;
         metadata_from(&meta).ok_or(VfsError::new(Errno::ENOENT))
     }
 
     fn readdir(&self, path: &str) -> VfsResult<Vec<DirEntry>> {
         let resolved = self.resolve(path)?;
-        let _guard = self.state();
         let dir = open_directory(&resolved.parent, &resolved.name)?;
         let mut entries = Vec::new();
         for entry in Dir::read_from(&dir).map_err(os_error)? {
@@ -422,7 +426,7 @@ impl Vfs for LocalVfs {
         state.handles.insert(
             handle,
             HandleState {
-                file,
+                file: Arc::new(file),
                 key: file_key(&meta),
                 readable: mode.read,
                 writable: mode.write,
@@ -433,21 +437,24 @@ impl Vfs for LocalVfs {
     }
 
     fn read_at(&self, handle: FileHandle, offset: u64, buf: &mut [u8]) -> VfsResult<usize> {
-        let state = self.state();
-        let handle = state
-            .handles
-            .get(&handle)
-            .ok_or(VfsError::new(Errno::EBADF))?;
-        if !handle.readable {
-            return Err(VfsError::new(Errno::EBADF));
-        }
+        let file = {
+            let state = self.state();
+            let handle = state
+                .handles
+                .get(&handle)
+                .ok_or(VfsError::new(Errno::EBADF))?;
+            if !handle.readable {
+                return Err(VfsError::new(Errno::EBADF));
+            }
+            Arc::clone(&handle.file)
+        };
 
         let mut total = 0;
         while total < buf.len() {
             let position = offset
                 .checked_add(total as u64)
                 .ok_or(VfsError::new(Errno::EINVAL))?;
-            match handle.file.read_at(&mut buf[total..], position) {
+            match file.read_at(&mut buf[total..], position) {
                 Ok(0) => break,
                 Ok(read) => total += read,
                 Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
@@ -554,7 +561,7 @@ struct State {
 
 #[derive(Debug)]
 struct HandleState {
-    file: File,
+    file: Arc<File>,
     key: FileKey,
     readable: bool,
     writable: bool,
@@ -577,15 +584,37 @@ enum EntryKind {
     Other,
 }
 
-/// The only namespace reference passed to mutations: an owned parent and a
-/// single entry name. Neither a host pathname nor a symlink is resolved again.
-struct Resolved {
-    parent: File,
+enum DirRef<'a> {
+    Borrowed(&'a File),
+    Owned(File),
+}
+
+impl Deref for DirRef<'_> {
+    type Target = File;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Borrowed(file) => file,
+            Self::Owned(file) => file,
+        }
+    }
+}
+
+impl AsFd for DirRef<'_> {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        (**self).as_fd()
+    }
+}
+
+/// The only namespace reference passed to mutations: a parent directory fd and
+/// a single entry name. Neither a host pathname nor a symlink is resolved again.
+struct Resolved<'a> {
+    parent: DirRef<'a>,
     name: String,
     components: Vec<String>,
 }
 
-impl Resolved {
+impl Resolved<'_> {
     fn is_root(&self) -> bool {
         self.components.is_empty()
     }

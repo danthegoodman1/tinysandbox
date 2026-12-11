@@ -804,3 +804,40 @@ test('mounts option does not clobber cwd or PWD and reserved commands throw Inva
     );
   }
 });
+
+test('custom async JsVfs handles concurrent calls in parallel and cancels on timeout', async () => {
+  const vfs = createMemoryVfs();
+  let inFlight = 0;
+  let maxInFlight = 0;
+  let releaseBoth;
+  const bothEntered = new Promise((resolve) => {
+    releaseBoth = resolve;
+  });
+  const baseStat = vfs.stat.bind(vfs);
+  vfs.stat = async (request) => {
+    inFlight++;
+    maxInFlight = Math.max(maxInFlight, inFlight);
+    if (inFlight >= 2) releaseBoth();
+    await bothEntered;
+    inFlight--;
+    return baseStat(request);
+  };
+
+  const sandbox = new Sandbox({ mounts: { disk: { type: 'custom', vfs } } });
+  const [a, b] = await Promise.all([
+    sandbox.fs.stat('/disk'),
+    sandbox.fs.stat('/disk'),
+  ]);
+  assert.equal(a.fileType, 'directory');
+  assert.equal(b.fileType, 'directory');
+  assert.equal(maxInFlight, 2, 'concurrent JsVfs calls must execute concurrently without runtime serialization');
+
+  const slowVfs = createMemoryVfs();
+  slowVfs.stat = () => new Promise(() => {});
+  const timeoutSandbox = new Sandbox({
+    mounts: { disk: { type: 'custom', vfs: slowVfs } },
+    limits: { wallTimeMs: 60 },
+  });
+  const res = await timeoutSandbox.exec('stat /disk/missing');
+  assert.equal(res.exitCode, 124);
+});

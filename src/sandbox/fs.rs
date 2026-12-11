@@ -15,7 +15,8 @@ use tokio::task;
 
 use super::command::BoxAsyncRead;
 use crate::vfs::{
-    DirEntry, Errno, FileHandle, FileType, Metadata, OpenMode, Vfs, VfsError, VfsResult,
+    DirEntry, Errno, FileHandle, FileType, Metadata, MountEntry, MountedVfs, OpenMode, VfsError,
+    VfsResult,
 };
 
 pub(crate) const STREAM_CHUNK_BYTES: usize = 64 * 1024;
@@ -23,7 +24,7 @@ pub(crate) const STREAM_CHUNK_BYTES: usize = 64 * 1024;
 /// Filesystem handle scoped to a sandbox command's current directory.
 #[derive(Clone)]
 pub struct Fs {
-    vfs: Arc<dyn Vfs>,
+    vfs: Arc<MountedVfs>,
     bin_commands: Arc<BTreeSet<String>>,
     cwd: String,
     limits: Limits,
@@ -33,7 +34,7 @@ pub struct Fs {
 impl Fs {
     /// Builds the sandbox's host facade: configured limits, no execution deadline.
     pub(crate) fn new(
-        vfs: Arc<dyn Vfs>,
+        vfs: Arc<MountedVfs>,
         bin_commands: Arc<BTreeSet<String>>,
         cwd: String,
         limits: Limits,
@@ -45,7 +46,7 @@ impl Fs {
     /// Builds a command's filesystem, taking its limits from the execution it
     /// belongs to so the two can never disagree.
     pub(crate) fn scoped(
-        vfs: Arc<dyn Vfs>,
+        vfs: Arc<MountedVfs>,
         bin_commands: Arc<BTreeSet<String>>,
         cwd: String,
         control: Arc<ExecutionControl>,
@@ -56,7 +57,7 @@ impl Fs {
     }
 
     fn build(
-        vfs: Arc<dyn Vfs>,
+        vfs: Arc<MountedVfs>,
         bin_commands: Arc<BTreeSet<String>>,
         cwd: String,
         limits: Limits,
@@ -68,6 +69,7 @@ impl Fs {
             files: Mutex::new(BTreeSet::new()),
             pools,
             control,
+            runtime: Mutex::new(tokio::runtime::Handle::try_current().ok()),
         });
         if let Some(control) = &handles.control {
             control.register(&handles);
@@ -151,8 +153,22 @@ impl Fs {
         if let Some(metadata) = self.bin_stat(&path) {
             return metadata;
         }
-        self.dispatch_path(&path.clone(), move |vfs| vfs.stat(&path))
-            .await
+        let Some(resolved) = self.vfs.resolve_path(&path)? else {
+            return Ok(Metadata {
+                file_type: FileType::Directory,
+                len: 0,
+            });
+        };
+        match resolved.backend {
+            MountEntry::Sync(vfs) => {
+                let inner = resolved.inner;
+                if vfs.is_fast_path(&inner) {
+                    return vfs.stat(&inner);
+                }
+                self.run_blocking(false, move || vfs.stat(&inner)).await
+            }
+            MountEntry::Async(vfs) => vfs.stat(&resolved.inner, &self.host_context()).await,
+        }
     }
 
     /// Reads directory entries for a path resolved relative to the current directory.
@@ -160,7 +176,7 @@ impl Fs {
         let path = self.resolve(path);
         self.check_path(&path)?;
         if path == "/" {
-            let mut entries = self.dispatch_path("/", move |vfs| vfs.readdir("/")).await?;
+            let mut entries = self.vfs.root_entries();
             entries.push(DirEntry {
                 name: "bin".to_owned(),
                 metadata: Metadata {
@@ -187,8 +203,19 @@ impl Fs {
         if path.starts_with("/bin/") {
             return Err(VfsError::new(Errno::ENOTDIR));
         }
-        self.dispatch_path(&path.clone(), move |vfs| vfs.readdir(&path))
-            .await
+        let Some(resolved) = self.vfs.resolve_path(&path)? else {
+            return Ok(self.vfs.root_entries());
+        };
+        match resolved.backend {
+            MountEntry::Sync(vfs) => {
+                let inner = resolved.inner;
+                if vfs.is_fast_path(&inner) {
+                    return vfs.readdir(&inner);
+                }
+                self.run_blocking(false, move || vfs.readdir(&inner)).await
+            }
+            MountEntry::Async(vfs) => vfs.readdir(&resolved.inner, &self.host_context()).await,
+        }
     }
 
     /// Creates a directory.
@@ -198,8 +225,23 @@ impl Fs {
         if is_bin_path(&path) {
             return Err(VfsError::new(Errno::EACCES));
         }
-        self.dispatch_path(&path.clone(), move |vfs| vfs.mkdir(&path))
-            .await
+        let resolved = match self.vfs.resolve_path(&path) {
+            Ok(Some(resolved)) if resolved.at_mount => return Err(VfsError::new(Errno::EEXIST)),
+            Ok(Some(resolved)) => resolved,
+            Ok(None) => return Err(VfsError::new(Errno::EACCES)),
+            Err(err) if err.errno() == Errno::ENOENT => return Err(VfsError::new(Errno::EACCES)),
+            Err(err) => return Err(err),
+        };
+        match resolved.backend {
+            MountEntry::Sync(vfs) => {
+                let inner = resolved.inner;
+                if vfs.is_fast_path(&inner) {
+                    return vfs.mkdir(&inner);
+                }
+                self.run_blocking(false, move || vfs.mkdir(&inner)).await
+            }
+            MountEntry::Async(vfs) => vfs.mkdir(&resolved.inner, &self.host_context()).await,
+        }
     }
 
     /// Renames a file or directory.
@@ -211,12 +253,45 @@ impl Fs {
         }
         self.check_path(&from)?;
         self.check_path(&to)?;
-        self.dispatch(
-            self.vfs.is_fast_path(&from) && self.vfs.is_fast_path(&to),
-            false,
-            move |vfs| vfs.rename(&from, &to),
-        )
-        .await
+        let from = self
+            .vfs
+            .resolve_path(&from)?
+            .ok_or(VfsError::new(Errno::EBUSY))?;
+        if from.at_mount {
+            return Err(VfsError::new(Errno::EBUSY));
+        }
+        let to = self
+            .vfs
+            .resolve_path(&to)
+            .map_err(|err| {
+                if err.errno() == Errno::ENOENT {
+                    VfsError::new(Errno::EACCES)
+                } else {
+                    err
+                }
+            })?
+            .ok_or(VfsError::new(Errno::EBUSY))?;
+        if to.at_mount {
+            return Err(VfsError::new(Errno::EBUSY));
+        }
+        if from.mount != to.mount {
+            return Err(VfsError::new(Errno::EXDEV));
+        }
+        match from.backend {
+            MountEntry::Sync(vfs) => {
+                let from_inner = from.inner;
+                let to_inner = to.inner;
+                if vfs.is_fast_path(&from_inner) && vfs.is_fast_path(&to_inner) {
+                    return vfs.rename(&from_inner, &to_inner);
+                }
+                self.run_blocking(false, move || vfs.rename(&from_inner, &to_inner))
+                    .await
+            }
+            MountEntry::Async(vfs) => {
+                vfs.rename(&from.inner, &to.inner, &self.host_context())
+                    .await
+            }
+        }
     }
 
     /// Removes a file.
@@ -226,8 +301,21 @@ impl Fs {
         if is_bin_path(&path) {
             return Err(VfsError::new(Errno::EACCES));
         }
-        self.dispatch_path(&path.clone(), move |vfs| vfs.unlink(&path))
-            .await
+        let resolved = match self.vfs.resolve_path(&path)? {
+            Some(resolved) if resolved.at_mount => return Err(VfsError::new(Errno::EISDIR)),
+            Some(resolved) => resolved,
+            None => return Err(VfsError::new(Errno::EISDIR)),
+        };
+        match resolved.backend {
+            MountEntry::Sync(vfs) => {
+                let inner = resolved.inner;
+                if vfs.is_fast_path(&inner) {
+                    return vfs.unlink(&inner);
+                }
+                self.run_blocking(false, move || vfs.unlink(&inner)).await
+            }
+            MountEntry::Async(vfs) => vfs.unlink(&resolved.inner, &self.host_context()).await,
+        }
     }
 
     /// Removes an empty directory.
@@ -237,8 +325,21 @@ impl Fs {
         if is_bin_path(&path) {
             return Err(VfsError::new(Errno::EACCES));
         }
-        self.dispatch_path(&path.clone(), move |vfs| vfs.rmdir(&path))
-            .await
+        let resolved = match self.vfs.resolve_path(&path)? {
+            Some(resolved) if resolved.at_mount => return Err(VfsError::new(Errno::EBUSY)),
+            Some(resolved) => resolved,
+            None => return Err(VfsError::new(Errno::EBUSY)),
+        };
+        match resolved.backend {
+            MountEntry::Sync(vfs) => {
+                let inner = resolved.inner;
+                if vfs.is_fast_path(&inner) {
+                    return vfs.rmdir(&inner);
+                }
+                self.run_blocking(false, move || vfs.rmdir(&inner)).await
+            }
+            MountEntry::Async(vfs) => vfs.rmdir(&resolved.inner, &self.host_context()).await,
+        }
     }
 
     /// Reads a whole file, bounded by `Limits::host_input_bytes`.
@@ -360,34 +461,82 @@ impl Fs {
                 VfsError::new(Errno::EACCES)
             });
         }
+        let resolved = self
+            .vfs
+            .resolve_path(&path)?
+            .ok_or(VfsError::new(Errno::EISDIR))?;
+        if resolved.at_mount {
+            return Err(VfsError::new(Errno::EISDIR));
+        }
         let registry = Arc::clone(&self.handles);
-        self.dispatch_path(&path.clone(), move |vfs| {
-            registry.reserve()?;
-            let handle = match vfs.open(&path, mode) {
-                Ok(handle) => handle,
-                Err(err) => {
-                    registry.release();
-                    return Err(err);
-                }
-            };
-            registry
-                .files
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(handle);
-            if registry.control.as_ref().is_some_and(|c| c.is_cancelled()) {
-                registry.remove(handle)?;
-                let _release = FileAdmission(&registry);
-                let _ = vfs.abort(handle);
-                return Err(VfsError::new(Errno::EIO));
+        registry.record_runtime();
+        match resolved.backend {
+            MountEntry::Sync(vfs) => {
+                let inner = resolved.inner;
+                let fast = vfs.is_fast_path(&inner);
+                let mounted = Arc::clone(&self.vfs);
+                let open_sync = move || {
+                    registry.reserve()?;
+                    let inner_handle = match vfs.open(&inner, mode) {
+                        Ok(handle) => handle,
+                        Err(err) => {
+                            registry.release();
+                            return Err(err);
+                        }
+                    };
+                    let handle = mounted
+                        .insert_handle_entry(MountEntry::Sync(Arc::clone(&vfs)), inner_handle);
+                    registry
+                        .files
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(handle);
+                    if registry.control.as_ref().is_some_and(|c| c.is_cancelled()) {
+                        registry.remove(handle)?;
+                        let _ = mounted.take_handle(handle);
+                        let _release = FileAdmission(&registry);
+                        let _ = vfs.abort(inner_handle);
+                        return Err(VfsError::new(Errno::EIO));
+                    }
+                    Ok(OpenHandoff {
+                        registry,
+                        handle: Some(handle),
+                    })
+                };
+                let mut handoff = if fast {
+                    open_sync()?
+                } else {
+                    self.run_blocking(false, open_sync).await?
+                };
+                Ok(handoff.handle.take().expect("open handle delivered once"))
             }
-            Ok(OpenHandoff {
-                registry,
-                handle: Some(handle),
-            })
-        })
-        .await
-        .map(|mut handoff| handoff.handle.take().expect("open handle delivered once"))
+            MountEntry::Async(vfs) => {
+                registry.reserve()?;
+                let mut reservation = ReservationGuard {
+                    registry: Arc::clone(&registry),
+                    active: true,
+                };
+                let ctx = self.host_context();
+                let inner_handle = vfs.open(&resolved.inner, mode, &ctx).await?;
+                let handle = self
+                    .vfs
+                    .insert_handle_entry(MountEntry::Async(Arc::clone(&vfs)), inner_handle);
+                registry
+                    .files
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(handle);
+                reservation.active = false;
+                if registry.control.as_ref().is_some_and(|c| c.is_cancelled()) {
+                    let _ = registry.remove(handle);
+                    let _ = self.vfs.take_handle(handle);
+                    let _release = FileAdmission(&registry);
+                    let _ = vfs.abort(inner_handle, &HostContext::unscoped()).await;
+                    return Err(VfsError::new(Errno::EIO));
+                }
+                Ok(handle)
+            }
+        }
     }
 
     /// Reads from a file handle at `offset`.
@@ -397,17 +546,38 @@ impl Fs {
         offset: u64,
         mut buf: Vec<u8>,
     ) -> VfsResult<(Vec<u8>, usize)> {
+        self.check()?;
         if buf.len() > self.max_io_bytes() {
             return Err(VfsError::new(Errno::EFBIG));
         }
-        self.dispatch(self.vfs.is_fast_handle(handle), false, move |vfs| {
-            let n = vfs.read_at(handle, offset, &mut buf)?;
-            if n > buf.len() {
-                return Err(VfsError::new(Errno::EIO));
+        let (backend, inner) = self.vfs.resolve_handle(handle)?;
+        match backend {
+            MountEntry::Sync(vfs) => {
+                let fast = vfs.is_fast_handle(inner);
+                let op = move || {
+                    let n = vfs.read_at(inner, offset, &mut buf)?;
+                    if n > buf.len() {
+                        return Err(VfsError::new(Errno::EIO));
+                    }
+                    Ok((buf, n))
+                };
+                if fast {
+                    op()
+                } else {
+                    self.run_blocking(false, op).await
+                }
             }
-            Ok((buf, n))
-        })
-        .await
+            MountEntry::Async(vfs) => {
+                let cap = buf.len();
+                let (buf, n) = vfs
+                    .read_at(inner, offset, buf, &self.host_context())
+                    .await?;
+                if n > cap || n > buf.len() {
+                    return Err(VfsError::new(Errno::EIO));
+                }
+                Ok((buf, n))
+            }
+        }
     }
 
     /// Writes to a file handle at `offset`.
@@ -417,25 +587,54 @@ impl Fs {
         offset: u64,
         data: Vec<u8>,
     ) -> VfsResult<usize> {
+        self.check()?;
         if data.len() > self.max_io_bytes() {
             return Err(VfsError::new(Errno::EFBIG));
         }
-        self.dispatch(self.vfs.is_fast_handle(handle), false, move |vfs| {
-            let n = vfs.write_at(handle, offset, &data)?;
-            if n > data.len() {
-                return Err(VfsError::new(Errno::EIO));
+        let (backend, inner) = self.vfs.resolve_handle(handle)?;
+        match backend {
+            MountEntry::Sync(vfs) => {
+                let fast = vfs.is_fast_handle(inner);
+                let op = move || {
+                    let n = vfs.write_at(inner, offset, &data)?;
+                    if n > data.len() {
+                        return Err(VfsError::new(Errno::EIO));
+                    }
+                    Ok(n)
+                };
+                if fast {
+                    op()
+                } else {
+                    self.run_blocking(false, op).await
+                }
             }
-            Ok(n)
-        })
-        .await
+            MountEntry::Async(vfs) => {
+                let len = data.len();
+                let n = vfs
+                    .write_at(inner, offset, data, &self.host_context())
+                    .await?;
+                if n > len {
+                    return Err(VfsError::new(Errno::EIO));
+                }
+                Ok(n)
+            }
+        }
     }
 
     /// Changes a file handle's length.
     pub async fn truncate(&self, handle: FileHandle, len: u64) -> VfsResult<()> {
-        self.dispatch(self.vfs.is_fast_handle(handle), false, move |vfs| {
-            vfs.truncate(handle, len)
-        })
-        .await
+        self.check()?;
+        let (backend, inner) = self.vfs.resolve_handle(handle)?;
+        match backend {
+            MountEntry::Sync(vfs) => {
+                if vfs.is_fast_handle(inner) {
+                    return vfs.truncate(inner, len);
+                }
+                self.run_blocking(false, move || vfs.truncate(inner, len))
+                    .await
+            }
+            MountEntry::Async(vfs) => vfs.truncate(inner, len, &self.host_context()).await,
+        }
     }
 
     /// Closes a file handle.
@@ -450,16 +649,38 @@ impl Fs {
 
     async fn finish(&self, handle: FileHandle, abort: bool) -> VfsResult<()> {
         let registry = Arc::clone(&self.handles);
-        self.dispatch(self.vfs.is_fast_handle(handle), true, move |vfs| {
-            registry.remove(handle)?;
-            let _release = FileAdmission(&registry);
-            if abort || registry.control.as_ref().is_some_and(|c| c.is_cancelled()) {
-                vfs.abort(handle)
-            } else {
-                vfs.close(handle)
+        let (backend, inner) = self.vfs.resolve_handle(handle)?;
+        match backend {
+            MountEntry::Sync(vfs) => {
+                let fast = vfs.is_fast_handle(inner);
+                let mounted = Arc::clone(&self.vfs);
+                let finish_sync = move || {
+                    registry.remove(handle)?;
+                    let _ = mounted.take_handle(handle);
+                    let _release = FileAdmission(&registry);
+                    if abort || registry.control.as_ref().is_some_and(|c| c.is_cancelled()) {
+                        vfs.abort(inner)
+                    } else {
+                        vfs.close(inner)
+                    }
+                };
+                if fast {
+                    finish_sync()
+                } else {
+                    self.run_blocking(true, finish_sync).await
+                }
             }
-        })
-        .await
+            MountEntry::Async(vfs) => {
+                registry.remove(handle)?;
+                let _ = self.vfs.take_handle(handle);
+                let _release = FileAdmission(&registry);
+                if abort || registry.control.as_ref().is_some_and(|c| c.is_cancelled()) {
+                    vfs.abort(inner, &HostContext::unscoped()).await
+                } else {
+                    vfs.close(inner, &self.host_context()).await
+                }
+            }
+        }
     }
 
     pub(crate) fn stream_reader_from_handle(&self, handle: FileHandle) -> BoxAsyncRead {
@@ -477,25 +698,13 @@ impl Fs {
         }
     }
 
-    async fn dispatch_path<R, F>(&self, path: &str, op: F) -> VfsResult<R>
+    async fn run_blocking<R, F>(&self, cleanup: bool, op: F) -> VfsResult<R>
     where
         R: Send + 'static,
-        F: FnOnce(&dyn Vfs) -> VfsResult<R> + Send + 'static,
-    {
-        self.check_path(path)?;
-        self.dispatch(self.vfs.is_fast_path(path), false, op).await
-    }
-
-    async fn dispatch<R, F>(&self, fast: bool, cleanup: bool, op: F) -> VfsResult<R>
-    where
-        R: Send + 'static,
-        F: FnOnce(&dyn Vfs) -> VfsResult<R> + Send + 'static,
+        F: FnOnce() -> VfsResult<R> + Send + 'static,
     {
         if !cleanup {
             self.check()?;
-        }
-        if fast {
-            return op(self.vfs.as_ref());
         }
         let permit = self
             .handles
@@ -504,13 +713,13 @@ impl Fs {
             .acquire_owned()
             .await
             .map_err(|_| VfsError::new(Errno::EIO))?;
-        let registry = Arc::clone(&self.handles);
+        let control = self.handles.control.clone();
         task::spawn_blocking(move || {
             let _permit = permit;
-            if !cleanup && let Some(control) = &registry.control {
+            if !cleanup && let Some(control) = &control {
                 control.check()?;
             }
-            op(registry.vfs.as_ref())
+            op()
         })
         .await
         .unwrap_or_else(|_| Err(VfsError::new(Errno::EIO)))
@@ -550,20 +759,37 @@ impl Fs {
 // on the pool's own threads, works without a Tokio runtime, and retains
 // admission until the backend actually releases the handle.
 pub(crate) struct HandleRegistry {
-    vfs: Arc<dyn Vfs>,
+    vfs: Arc<MountedVfs>,
     files: Mutex<BTreeSet<FileHandle>>,
     pools: Arc<Pools>,
     control: Option<Arc<ExecutionControl>>,
+    runtime: Mutex<Option<tokio::runtime::Handle>>,
 }
 impl HandleRegistry {
+    fn record_runtime(&self) {
+        let mut slot = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_none() {
+            *slot = tokio::runtime::Handle::try_current().ok();
+        }
+    }
+    fn runtime_handle(&self) -> Option<tokio::runtime::Handle> {
+        tokio::runtime::Handle::try_current().ok().or_else(|| {
+            self.runtime
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+        })
+    }
     pub(crate) fn abandon_all(&self) {
         let files = std::mem::take(&mut *self.files.lock().unwrap_or_else(|e| e.into_inner()));
+        let runtime = self.runtime_handle();
         for handle in files {
             cleanup_handle(
                 Arc::clone(&self.vfs),
                 handle,
                 Arc::clone(&self.pools),
                 self.control.clone(),
+                runtime.clone(),
             );
         }
     }
@@ -608,19 +834,33 @@ impl HandleRegistry {
                 handle,
                 Arc::clone(&self.pools),
                 self.control.clone(),
+                self.runtime_handle(),
             );
         }
     }
 }
 impl Drop for HandleRegistry {
     fn drop(&mut self) {
+        let runtime = self.runtime_handle();
         for handle in std::mem::take(self.files.get_mut().unwrap_or_else(|e| e.into_inner())) {
             cleanup_handle(
                 Arc::clone(&self.vfs),
                 handle,
                 Arc::clone(&self.pools),
                 self.control.clone(),
+                runtime.clone(),
             );
+        }
+    }
+}
+struct ReservationGuard {
+    registry: Arc<HandleRegistry>,
+    active: bool,
+}
+impl Drop for ReservationGuard {
+    fn drop(&mut self) {
+        if self.active {
+            self.registry.release();
         }
     }
 }
@@ -644,25 +884,53 @@ impl Drop for FileAdmission<'_> {
     }
 }
 fn cleanup_handle(
-    vfs: Arc<dyn Vfs>,
+    vfs: Arc<MountedVfs>,
     handle: FileHandle,
     pools: Arc<Pools>,
     control: Option<Arc<ExecutionControl>>,
+    runtime: Option<tokio::runtime::Handle>,
 ) {
-    let fast = vfs.is_fast_handle(handle);
-    let spawner = Arc::clone(&pools);
-    let release = move || {
-        let _ = vfs.abort(handle);
+    let release_admission = move |pools: &Arc<Pools>, control: &Option<Arc<ExecutionControl>>| {
         pools.release_file();
         if let Some(control) = control {
             control.release_file();
         }
     };
-    if fast {
-        release();
+    let Ok((backend, inner)) = vfs.take_handle(handle) else {
+        release_admission(&pools, &control);
         return;
+    };
+    match backend {
+        MountEntry::Sync(sync_vfs) => {
+            let fast = sync_vfs.is_fast_handle(inner);
+            let spawner = Arc::clone(&pools);
+            let release = move || {
+                let _ = sync_vfs.abort(inner);
+                pools.release_file();
+                if let Some(control) = control {
+                    control.release_file();
+                }
+            };
+            if fast {
+                release();
+                return;
+            }
+            spawner.spawn_cleanup(Box::new(release));
+        }
+        MountEntry::Async(async_vfs) => {
+            if let Some(rt) = runtime {
+                rt.spawn(async move {
+                    let _ = async_vfs.abort(inner, &HostContext::unscoped()).await;
+                    pools.release_file();
+                    if let Some(control) = control {
+                        control.release_file();
+                    }
+                });
+            } else {
+                release_admission(&pools, &control);
+            }
+        }
     }
-    spawner.spawn_cleanup(Box::new(release));
 }
 
 type ReadAtFuture = Pin<Box<dyn Future<Output = VfsResult<(Vec<u8>, usize)>> + Send>>;

@@ -328,14 +328,10 @@ fn run_quickjs_inner(
             limits.source_bytes
         )));
     }
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .build()
-        .map_err(wasmtime::Error::new)?;
     let mut store = Store::new(
         &compiled.engine,
         HostState::new(HostStateConfig {
             fs,
-            runtime,
             host_runtime,
             globals: js_globals,
             fetch: js_fetch,
@@ -521,7 +517,6 @@ fn load_module(engine: &Engine) -> wasmtime::Result<Module> {
 
 struct HostState {
     fs: Fs,
-    runtime: tokio::runtime::Runtime,
     host_runtime: tokio::runtime::Handle,
     globals: Arc<BTreeMap<String, Arc<dyn JsGlobal>>>,
     fetch: Option<Arc<dyn Fetch>>,
@@ -542,7 +537,6 @@ struct HostState {
 
 struct HostStateConfig {
     fs: Fs,
-    runtime: tokio::runtime::Runtime,
     host_runtime: tokio::runtime::Handle,
     globals: Arc<BTreeMap<String, Arc<dyn JsGlobal>>>,
     fetch: Option<Arc<dyn Fetch>>,
@@ -556,7 +550,6 @@ impl HostState {
     fn new(config: HostStateConfig) -> Self {
         let HostStateConfig {
             fs,
-            runtime,
             host_runtime,
             globals,
             fetch,
@@ -568,7 +561,6 @@ impl HostState {
         let limiter = WasmLimiter::new(limits.wasm_memory_bytes, peak_memory_bytes, fs.clone());
         Self {
             fs,
-            runtime,
             host_runtime,
             globals,
             fetch,
@@ -589,7 +581,7 @@ impl HostState {
     }
 
     fn block_on<F: Future>(&self, future: F) -> F::Output {
-        self.runtime.block_on(future)
+        self.host_runtime.block_on(future)
     }
 
     fn remaining_wall_time(&self) -> Duration {

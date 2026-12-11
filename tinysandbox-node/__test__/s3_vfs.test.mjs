@@ -236,11 +236,13 @@ test('S3 mount writes through host, shell, and embedded JS APIs', { skip: !live 
   assert.deepEqual(await sandbox.fs.readdir('/input'), [])
 })
 
-test('S3 mount reports an oversized edit as EFBIG', { skip: !live }, async () => {
+test('S3 mount reports an oversized edit as EFBIG while allowing unwritten r+ reads', { skip: !live }, async () => {
   const sandbox = sandboxWithS3({ ...liveOptions(), maxEditBytes: 16 })
   const handle = await sandbox.fs.open('/input/large.txt', { read: true, write: true })
   try {
-    await assert.rejects(() => sandbox.fs.readAt(handle, 0, 8), { code: 'EFBIG' })
+    const prefix = await sandbox.fs.readAt(handle, 0, 8)
+    assert.equal(prefix.byteLength, 8)
+    await assert.rejects(() => sandbox.fs.writeAt(handle, 0, Buffer.from('x')), { code: 'EFBIG' })
   } finally {
     await sandbox.fs.close(handle)
   }

@@ -6,11 +6,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use napi::bindgen_prelude::{
-    AsyncTask, Buffer, External, FnArgs, FromNapiValue, Function, JsObjectValue, Object, Promise,
+    Buffer, External, FnArgs, FromNapiValue, Function, JsObjectValue, Object, Promise, PromiseRaw,
     Unknown, ValueType,
 };
 use napi::threadsafe_function::ThreadsafeFunction;
-use napi::{Error, JsExternal, Result, Status, Task};
+use napi::{Error, JsExternal, Result, Status};
 use napi_derive::napi;
 use serde_json::Value;
 use tinysandbox::sandbox::{
@@ -19,8 +19,8 @@ use tinysandbox::sandbox::{
     JsGlobalError, JsGlobals, Limits, PoolCapacity, Pools, Sandbox as CoreSandbox,
 };
 use tinysandbox::vfs::{
-    DirEntry, Errno, FileHandle, FileType, InMemoryVfs, Metadata, OpenMode, Vfs, VfsError,
-    VfsQuota, VfsResult, VfsStats,
+    AsyncVfs, DirEntry, Errno, FileHandle, FileType, InMemoryVfs, Metadata, OpenMode, Vfs,
+    VfsContext, VfsError, VfsFuture, VfsQuota, VfsResult, VfsStats,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -199,20 +199,24 @@ impl Sandbox {
                     })?;
                     let mount: Object<'_> = mounts.get_named_property(&name)?;
                     let kind: String = mount.get_named_property("type")?;
-                    let vfs: Arc<dyn Vfs> = match kind.as_str() {
-                        "memory" => Arc::new(InMemoryVfs::new(parse_vfs_quota(
-                            &mount,
-                            &format!("memory mount '{name}'"),
-                        )?)),
+                    match kind.as_str() {
+                        "memory" => {
+                            let vfs: Arc<dyn Vfs> = Arc::new(InMemoryVfs::new(parse_vfs_quota(
+                                &mount,
+                                &format!("memory mount '{name}'"),
+                            )?));
+                            builder = builder.mount_arc(name, vfs);
+                        }
                         "custom" => {
                             let custom: Object<'_> = mount.get_named_property("vfs")?;
-                            Arc::new(JsVfs::new(custom)?)
+                            let vfs: Arc<dyn AsyncVfs> = Arc::new(JsVfs::new(custom)?);
+                            builder = builder.mount_async_arc(name, vfs);
                         }
                         #[cfg(unix)]
                         "local" => {
                             let local = build_local_vfs(&mount, &name)?;
                             local_vfs.insert(name.clone(), Arc::clone(&local));
-                            local
+                            builder = builder.mount_arc(name, local);
                         }
                         #[cfg(not(unix))]
                         "local" => {
@@ -221,7 +225,10 @@ impl Sandbox {
                                 format!("local mount '{name}' is only supported on Unix hosts"),
                             ));
                         }
-                        "s3" => build_s3_vfs(&mount)?,
+                        "s3" => {
+                            let vfs: Arc<dyn AsyncVfs> = build_s3_vfs(&mount)?;
+                            builder = builder.mount_async_arc(name, vfs);
+                        }
                         _ => {
                             return Err(Error::new(
                                 Status::InvalidArg,
@@ -229,7 +236,6 @@ impl Sandbox {
                             ));
                         }
                     };
-                    builder = builder.mount_arc(name, vfs);
                 }
             }
             if let Some(env) = get_optional_object(&options, "env")? {
@@ -395,16 +401,11 @@ impl Sandbox {
 
     #[napi]
     pub async fn stats(&self) -> Result<SandboxStats> {
-        let inner = Arc::clone(&self.inner);
-        tokio::task::spawn_blocking(move || {
-            let stats = inner.stats();
-            SandboxStats {
-                commands_run: stats.commands_run as f64,
-                vfs: stats.vfs.map(VfsStatsJs::from),
-            }
+        let stats = self.inner.stats_async().await;
+        Ok(SandboxStats {
+            commands_run: stats.commands_run as f64,
+            vfs: stats.vfs.map(VfsStatsJs::from),
         })
-        .await
-        .map_err(|err| Error::new(Status::GenericFailure, err.to_string()))
     }
 
     /// Rescans a local mount's host directory and replaces its quota usage.
@@ -817,7 +818,6 @@ fn header_pairs_from_js(
 
 struct JsVfs {
     callbacks: HashMap<&'static str, JsVfsCallback>,
-    runtime: tokio::runtime::Runtime,
 }
 
 impl JsVfs {
@@ -835,29 +835,34 @@ impl JsVfs {
             }
         }
 
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_time()
-            .build()
-            .map_err(|err| Error::new(Status::GenericFailure, err.to_string()))?;
-
-        Ok(Self { callbacks, runtime })
+        Ok(Self { callbacks })
     }
 
-    fn call(&self, name: &'static str, request: VfsRequest) -> VfsResult<VfsResponse> {
+    async fn call(
+        &self,
+        name: &'static str,
+        request: VfsRequest,
+        ctx: &VfsContext,
+    ) -> VfsResult<VfsResponse> {
+        if ctx.is_cancelled() {
+            return Err(VfsError::new(Errno::EIO));
+        }
         let callback = self
             .callbacks
             .get(name)
             .ok_or(VfsError::new(Errno::EINVAL))?;
-        let response = self
-            .runtime
-            .block_on(async {
-                let promise = callback
-                    .call_async_catch(request)
-                    .await
-                    .map_err(|_| Errno::EINVAL)?;
-                promise.await.map_err(|_| Errno::EINVAL)
-            })
-            .map_err(VfsError::new)?;
+        let call_fut = async {
+            let promise = callback
+                .call_async_catch(request)
+                .await
+                .map_err(|_| Errno::EINVAL)?;
+            promise.await.map_err(|_| Errno::EINVAL)
+        };
+        let response = tokio::select! {
+            biased;
+            _ = ctx.cancelled() => return Err(VfsError::new(Errno::EIO)),
+            res = call_fut => res.map_err(VfsError::new)?,
+        };
 
         if let Some(error) = response.error {
             return Err(VfsError::new(errno_from_code(error.code.as_deref())));
@@ -867,139 +872,210 @@ impl JsVfs {
     }
 }
 
-impl Vfs for JsVfs {
-    fn stat(&self, path: &str) -> VfsResult<Metadata> {
-        response_metadata(self.call("stat", VfsRequest::path(path))?)
-    }
-
-    fn readdir(&self, path: &str) -> VfsResult<Vec<DirEntry>> {
-        let response = self.call("readdir", VfsRequest::path(path))?;
-        response
-            .entries
-            .ok_or(VfsError::new(Errno::EINVAL))?
-            .into_iter()
-            .map(DirEntry::try_from)
-            .collect()
-    }
-
-    fn mkdir(&self, path: &str) -> VfsResult<()> {
-        self.call("mkdir", VfsRequest::path(path)).map(drop)
-    }
-
-    fn rename(&self, from: &str, to: &str) -> VfsResult<()> {
-        self.call(
-            "rename",
-            VfsRequest {
-                from: Some(from.to_owned()),
-                to: Some(to.to_owned()),
-                ..VfsRequest::default()
-            },
+impl AsyncVfs for JsVfs {
+    fn stat<'a>(&'a self, path: &'a str, ctx: &'a VfsContext) -> VfsFuture<'a, Metadata> {
+        Box::pin(
+            async move { response_metadata(self.call("stat", VfsRequest::path(path), ctx).await?) },
         )
-        .map(drop)
     }
 
-    fn unlink(&self, path: &str) -> VfsResult<()> {
-        self.call("unlink", VfsRequest::path(path)).map(drop)
+    fn readdir<'a>(&'a self, path: &'a str, ctx: &'a VfsContext) -> VfsFuture<'a, Vec<DirEntry>> {
+        Box::pin(async move {
+            let response = self.call("readdir", VfsRequest::path(path), ctx).await?;
+            response
+                .entries
+                .ok_or(VfsError::new(Errno::EINVAL))?
+                .into_iter()
+                .map(DirEntry::try_from)
+                .collect()
+        })
     }
 
-    fn rmdir(&self, path: &str) -> VfsResult<()> {
-        self.call("rmdir", VfsRequest::path(path)).map(drop)
+    fn mkdir<'a>(&'a self, path: &'a str, ctx: &'a VfsContext) -> VfsFuture<'a, ()> {
+        Box::pin(async move {
+            self.call("mkdir", VfsRequest::path(path), ctx)
+                .await
+                .map(drop)
+        })
     }
 
-    fn open(&self, path: &str, mode: OpenMode) -> VfsResult<FileHandle> {
-        let response = self.call(
-            "open",
-            VfsRequest {
-                path: Some(path.to_owned()),
-                mode: Some(OpenModeJs::from(mode)),
-                ..VfsRequest::default()
-            },
-        )?;
-        response
-            .handle
-            .ok_or(VfsError::new(Errno::EINVAL))
-            .and_then(|handle| u64_from_js(handle).map(FileHandle::new))
+    fn rename<'a>(&'a self, from: &'a str, to: &'a str, ctx: &'a VfsContext) -> VfsFuture<'a, ()> {
+        Box::pin(async move {
+            self.call(
+                "rename",
+                VfsRequest {
+                    from: Some(from.to_owned()),
+                    to: Some(to.to_owned()),
+                    ..VfsRequest::default()
+                },
+                ctx,
+            )
+            .await
+            .map(drop)
+        })
     }
 
-    fn read_at(&self, handle: FileHandle, offset: u64, buf: &mut [u8]) -> VfsResult<usize> {
-        let response = self.call(
-            "readAt",
-            VfsRequest {
-                handle: Some(handle.raw() as f64),
-                offset: Some(offset as f64),
-                len: Some(buf.len() as f64),
-                ..VfsRequest::default()
-            },
-        )?;
-        let data = response.data.ok_or(VfsError::new(Errno::EINVAL))?;
-        let read = match response.bytes_read {
-            Some(read) => f64_to_usize_lossless(read)?,
-            None => data.len(),
-        };
-        let copy_len = read.min(data.len()).min(buf.len());
-        buf[..copy_len].copy_from_slice(&data[..copy_len]);
-        Ok(copy_len)
+    fn unlink<'a>(&'a self, path: &'a str, ctx: &'a VfsContext) -> VfsFuture<'a, ()> {
+        Box::pin(async move {
+            self.call("unlink", VfsRequest::path(path), ctx)
+                .await
+                .map(drop)
+        })
     }
 
-    fn write_at(&self, handle: FileHandle, offset: u64, data: &[u8]) -> VfsResult<usize> {
-        let response = self.call(
-            "writeAt",
-            VfsRequest {
-                handle: Some(handle.raw() as f64),
-                offset: Some(offset as f64),
-                data: Some(Buffer::from(data.to_vec())),
-                ..VfsRequest::default()
-            },
-        )?;
-        response
-            .bytes_written
-            .map(f64_to_usize_lossless)
-            .unwrap_or(Ok(data.len()))
+    fn rmdir<'a>(&'a self, path: &'a str, ctx: &'a VfsContext) -> VfsFuture<'a, ()> {
+        Box::pin(async move {
+            self.call("rmdir", VfsRequest::path(path), ctx)
+                .await
+                .map(drop)
+        })
     }
 
-    fn truncate(&self, handle: FileHandle, len: u64) -> VfsResult<()> {
-        self.call(
-            "truncate",
-            VfsRequest {
-                handle: Some(handle.raw() as f64),
-                len: Some(len as f64),
-                ..VfsRequest::default()
-            },
-        )
-        .map(drop)
+    fn open<'a>(
+        &'a self,
+        path: &'a str,
+        mode: OpenMode,
+        ctx: &'a VfsContext,
+    ) -> VfsFuture<'a, FileHandle> {
+        Box::pin(async move {
+            let response = self
+                .call(
+                    "open",
+                    VfsRequest {
+                        path: Some(path.to_owned()),
+                        mode: Some(OpenModeJs::from(mode)),
+                        ..VfsRequest::default()
+                    },
+                    ctx,
+                )
+                .await?;
+            response
+                .handle
+                .ok_or(VfsError::new(Errno::EINVAL))
+                .and_then(|handle| u64_from_js(handle).map(FileHandle::new))
+        })
     }
 
-    fn close(&self, handle: FileHandle) -> VfsResult<()> {
-        self.call(
-            "close",
-            VfsRequest {
-                handle: Some(handle.raw() as f64),
-                ..VfsRequest::default()
-            },
-        )
-        .map(drop)
+    fn read_at<'a>(
+        &'a self,
+        handle: FileHandle,
+        offset: u64,
+        mut buf: Vec<u8>,
+        ctx: &'a VfsContext,
+    ) -> VfsFuture<'a, (Vec<u8>, usize)> {
+        Box::pin(async move {
+            let response = self
+                .call(
+                    "readAt",
+                    VfsRequest {
+                        handle: Some(handle.raw() as f64),
+                        offset: Some(offset as f64),
+                        len: Some(buf.len() as f64),
+                        ..VfsRequest::default()
+                    },
+                    ctx,
+                )
+                .await?;
+            let data = response.data.ok_or(VfsError::new(Errno::EINVAL))?;
+            let read = match response.bytes_read {
+                Some(read) => f64_to_usize_lossless(read)?,
+                None => data.len(),
+            };
+            let copy_len = read.min(data.len()).min(buf.len());
+            buf[..copy_len].copy_from_slice(&data[..copy_len]);
+            Ok((buf, copy_len))
+        })
     }
 
-    fn abort(&self, handle: FileHandle) -> VfsResult<()> {
-        if !self.callbacks.contains_key("abort") {
-            return self.close(handle);
-        }
-        self.call(
-            "abort",
-            VfsRequest {
-                handle: Some(handle.raw() as f64),
-                ..VfsRequest::default()
-            },
-        )
-        .map(drop)
+    fn write_at<'a>(
+        &'a self,
+        handle: FileHandle,
+        offset: u64,
+        data: Vec<u8>,
+        ctx: &'a VfsContext,
+    ) -> VfsFuture<'a, usize> {
+        Box::pin(async move {
+            let len = data.len();
+            let response = self
+                .call(
+                    "writeAt",
+                    VfsRequest {
+                        handle: Some(handle.raw() as f64),
+                        offset: Some(offset as f64),
+                        data: Some(Buffer::from(data)),
+                        ..VfsRequest::default()
+                    },
+                    ctx,
+                )
+                .await?;
+            response
+                .bytes_written
+                .map(f64_to_usize_lossless)
+                .unwrap_or(Ok(len))
+        })
     }
 
-    fn stats(&self) -> Option<VfsResult<VfsStats>> {
+    fn truncate<'a>(
+        &'a self,
+        handle: FileHandle,
+        len: u64,
+        ctx: &'a VfsContext,
+    ) -> VfsFuture<'a, ()> {
+        Box::pin(async move {
+            self.call(
+                "truncate",
+                VfsRequest {
+                    handle: Some(handle.raw() as f64),
+                    len: Some(len as f64),
+                    ..VfsRequest::default()
+                },
+                ctx,
+            )
+            .await
+            .map(drop)
+        })
+    }
+
+    fn close<'a>(&'a self, handle: FileHandle, ctx: &'a VfsContext) -> VfsFuture<'a, ()> {
+        Box::pin(async move {
+            self.call(
+                "close",
+                VfsRequest {
+                    handle: Some(handle.raw() as f64),
+                    ..VfsRequest::default()
+                },
+                ctx,
+            )
+            .await
+            .map(drop)
+        })
+    }
+
+    fn abort<'a>(&'a self, handle: FileHandle, ctx: &'a VfsContext) -> VfsFuture<'a, ()> {
+        Box::pin(async move {
+            if !self.callbacks.contains_key("abort") {
+                return AsyncVfs::close(self, handle, ctx).await;
+            }
+            self.call(
+                "abort",
+                VfsRequest {
+                    handle: Some(handle.raw() as f64),
+                    ..VfsRequest::default()
+                },
+                ctx,
+            )
+            .await
+            .map(drop)
+        })
+    }
+
+    fn stats<'a>(&'a self, ctx: &'a VfsContext) -> Option<VfsFuture<'a, VfsStats>> {
         let _ = self.callbacks.get("stats")?;
-        Some(
-            self.call("stats", VfsRequest::default())
-                .and_then(response_stats),
-        )
+        Some(Box::pin(async move {
+            self.call("stats", VfsRequest::default(), ctx)
+                .await
+                .and_then(response_stats)
+        }))
     }
 }
 
@@ -1023,57 +1099,82 @@ impl FromNapiValue for JsVfsHandle {
     }
 }
 
-impl Vfs for JsVfsHandle {
+struct BlockingJsVfs {
+    inner: Arc<JsVfs>,
+    runtime: tokio::runtime::Handle,
+}
+
+impl Vfs for BlockingJsVfs {
     fn stat(&self, path: &str) -> VfsResult<Metadata> {
-        self.inner.stat(path)
+        let ctx = VfsContext::unscoped();
+        self.runtime.block_on(self.inner.stat(path, &ctx))
     }
 
     fn readdir(&self, path: &str) -> VfsResult<Vec<DirEntry>> {
-        self.inner.readdir(path)
+        let ctx = VfsContext::unscoped();
+        self.runtime.block_on(self.inner.readdir(path, &ctx))
     }
 
     fn mkdir(&self, path: &str) -> VfsResult<()> {
-        self.inner.mkdir(path)
+        let ctx = VfsContext::unscoped();
+        self.runtime.block_on(self.inner.mkdir(path, &ctx))
     }
 
     fn rename(&self, from: &str, to: &str) -> VfsResult<()> {
-        self.inner.rename(from, to)
+        let ctx = VfsContext::unscoped();
+        self.runtime.block_on(self.inner.rename(from, to, &ctx))
     }
 
     fn unlink(&self, path: &str) -> VfsResult<()> {
-        self.inner.unlink(path)
+        let ctx = VfsContext::unscoped();
+        self.runtime.block_on(self.inner.unlink(path, &ctx))
     }
 
     fn rmdir(&self, path: &str) -> VfsResult<()> {
-        self.inner.rmdir(path)
+        let ctx = VfsContext::unscoped();
+        self.runtime.block_on(self.inner.rmdir(path, &ctx))
     }
 
     fn open(&self, path: &str, mode: OpenMode) -> VfsResult<FileHandle> {
-        self.inner.open(path, mode)
+        let ctx = VfsContext::unscoped();
+        self.runtime.block_on(self.inner.open(path, mode, &ctx))
     }
 
     fn read_at(&self, handle: FileHandle, offset: u64, buf: &mut [u8]) -> VfsResult<usize> {
-        self.inner.read_at(handle, offset, buf)
+        let ctx = VfsContext::unscoped();
+        let (out, n) =
+            self.runtime
+                .block_on(self.inner.read_at(handle, offset, vec![0; buf.len()], &ctx))?;
+        buf[..n].copy_from_slice(&out[..n]);
+        Ok(n)
     }
 
     fn write_at(&self, handle: FileHandle, offset: u64, data: &[u8]) -> VfsResult<usize> {
-        self.inner.write_at(handle, offset, data)
+        let ctx = VfsContext::unscoped();
+        self.runtime
+            .block_on(self.inner.write_at(handle, offset, data.to_vec(), &ctx))
     }
 
     fn truncate(&self, handle: FileHandle, len: u64) -> VfsResult<()> {
-        self.inner.truncate(handle, len)
+        let ctx = VfsContext::unscoped();
+        self.runtime
+            .block_on(self.inner.truncate(handle, len, &ctx))
     }
 
     fn close(&self, handle: FileHandle) -> VfsResult<()> {
-        self.inner.close(handle)
+        let ctx = VfsContext::unscoped();
+        self.runtime.block_on(self.inner.close(handle, &ctx))
     }
 
     fn abort(&self, handle: FileHandle) -> VfsResult<()> {
-        self.inner.abort(handle)
+        let ctx = VfsContext::unscoped();
+        self.runtime.block_on(self.inner.abort(handle, &ctx))
     }
 
     fn stats(&self) -> Option<VfsResult<VfsStats>> {
-        self.inner.stats()
+        let ctx = VfsContext::unscoped();
+        let fut = self.inner.stats(&ctx)?;
+        Some(self.runtime.block_on(fut))
     }
 }
 
@@ -1115,82 +1216,53 @@ pub fn create_js_vfs(vfs: Object<'_>) -> Result<External<JsVfsExternal>> {
     }))
 }
 
-struct JsVfsFactory {
-    callback: JsVfsFactoryCallback,
-    runtime: tokio::runtime::Runtime,
-}
-
-impl JsVfsFactory {
-    fn new(factory: Function<'_, VfsQuotaJs, Promise<JsVfsHandle>>) -> Result<Self> {
-        let callback = factory
+#[napi(ts_args_type = "factory: (quota: VfsQuotaJs) => Promise<ExternalObject<unknown>>")]
+pub fn run_conformance<'env>(
+    env: &'env napi::Env,
+    factory: Function<'env, VfsQuotaJs, Promise<JsVfsHandle>>,
+) -> Result<PromiseRaw<'env, ConformanceResult>> {
+    let callback: JsVfsFactoryCallback = Arc::new(
+        factory
             .build_threadsafe_function::<VfsQuotaJs>()
             .callee_handled::<false>()
             .weak::<true>()
-            .build_callback(|ctx| Ok(ctx.value))?;
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_time()
-            .build()
-            .map_err(|err| Error::new(Status::GenericFailure, err.to_string()))?;
-        Ok(Self {
-            callback: Arc::new(callback),
-            runtime,
+            .build_callback(|ctx| Ok(ctx.value))?,
+    );
+    env.spawn_future(async move {
+        let handle = tokio::runtime::Handle::current();
+        tokio::task::spawn_blocking(move || {
+            let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                tinysandbox::vfs::conformance::run(|quota| {
+                    let vfs_handle = handle
+                        .block_on(async {
+                            let promise = callback
+                                .call_async_catch(VfsQuotaJs::from(quota))
+                                .await
+                                .map_err(|_| VfsError::new(Errno::EINVAL))?;
+                            promise.await.map_err(|_| VfsError::new(Errno::EINVAL))
+                        })
+                        .unwrap_or_else(|err| panic!("JS VFS factory failed: {err}"));
+                    BlockingJsVfs {
+                        inner: vfs_handle.inner,
+                        runtime: handle.clone(),
+                    }
+                });
+            }));
+
+            match result {
+                Ok(()) => Ok(ConformanceResult {
+                    ok: true,
+                    snapshots: "unsupported".to_owned(),
+                }),
+                Err(payload) => Err(Error::new(
+                    Status::GenericFailure,
+                    panic_message(payload.as_ref()),
+                )),
+            }
         })
-    }
-
-    fn create(&self, quota: VfsQuota) -> VfsResult<JsVfsHandle> {
-        self.runtime
-            .block_on(async {
-                let promise = self
-                    .callback
-                    .call_async_catch(VfsQuotaJs::from(quota))
-                    .await
-                    .map_err(|_| Errno::EINVAL)?;
-                promise.await.map_err(|_| Errno::EINVAL)
-            })
-            .map_err(VfsError::new)
-    }
-}
-
-pub struct ConformanceTask {
-    factory: JsVfsFactory,
-}
-
-impl Task for ConformanceTask {
-    type Output = ConformanceResult;
-    type JsValue = ConformanceResult;
-
-    fn compute(&mut self) -> Result<Self::Output> {
-        let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
-            tinysandbox::vfs::conformance::run(|quota| match self.factory.create(quota) {
-                Ok(vfs) => vfs,
-                Err(err) => panic!("JS VFS factory failed: {err}"),
-            });
-        }));
-
-        match result {
-            Ok(()) => Ok(ConformanceResult {
-                ok: true,
-                snapshots: "unsupported".to_owned(),
-            }),
-            Err(payload) => Err(Error::new(
-                Status::GenericFailure,
-                panic_message(payload.as_ref()),
-            )),
-        }
-    }
-
-    fn resolve(&mut self, _env: napi::Env, output: Self::Output) -> Result<Self::JsValue> {
-        Ok(output)
-    }
-}
-
-#[napi(ts_args_type = "factory: (quota: VfsQuotaJs) => Promise<ExternalObject<unknown>>")]
-pub fn run_conformance(
-    factory: Function<'_, VfsQuotaJs, Promise<JsVfsHandle>>,
-) -> Result<AsyncTask<ConformanceTask>> {
-    Ok(AsyncTask::new(ConformanceTask {
-        factory: JsVfsFactory::new(factory)?,
-    }))
+        .await
+        .map_err(|err| Error::new(Status::GenericFailure, err.to_string()))?
+    })
 }
 
 #[napi(object)]
@@ -1555,7 +1627,114 @@ struct S3Credentials {
     session_token: Option<String>,
 }
 
-fn build_s3_vfs(options: &Object<'_>) -> Result<Arc<tinysandbox::vfs::S3Vfs>> {
+struct LazyS3Vfs {
+    options: S3ClientOptions,
+    bucket: String,
+    prefix: Option<String>,
+    config: tinysandbox::vfs::S3VfsConfig,
+    inner: tokio::sync::OnceCell<tinysandbox::vfs::S3Vfs>,
+}
+
+impl LazyS3Vfs {
+    async fn vfs(&self, ctx: &VfsContext) -> VfsResult<&tinysandbox::vfs::S3Vfs> {
+        if ctx.is_cancelled() {
+            return Err(VfsError::new(Errno::EIO));
+        }
+        let init = self.inner.get_or_try_init(|| async {
+            let client = build_s3_client(&self.options).await;
+            tinysandbox::vfs::S3Vfs::with_config(
+                client,
+                self.bucket.clone(),
+                self.prefix.as_deref(),
+                self.config.clone(),
+            )
+        });
+        tokio::select! {
+            biased;
+            _ = ctx.cancelled() => Err(VfsError::new(Errno::EIO)),
+            res = init => res,
+        }
+    }
+}
+
+impl AsyncVfs for LazyS3Vfs {
+    fn stat<'a>(&'a self, path: &'a str, ctx: &'a VfsContext) -> VfsFuture<'a, Metadata> {
+        Box::pin(async move { self.vfs(ctx).await?.stat(path, ctx).await })
+    }
+
+    fn readdir<'a>(&'a self, path: &'a str, ctx: &'a VfsContext) -> VfsFuture<'a, Vec<DirEntry>> {
+        Box::pin(async move { self.vfs(ctx).await?.readdir(path, ctx).await })
+    }
+
+    fn mkdir<'a>(&'a self, path: &'a str, ctx: &'a VfsContext) -> VfsFuture<'a, ()> {
+        Box::pin(async move { self.vfs(ctx).await?.mkdir(path, ctx).await })
+    }
+
+    fn rename<'a>(&'a self, from: &'a str, to: &'a str, ctx: &'a VfsContext) -> VfsFuture<'a, ()> {
+        Box::pin(async move { self.vfs(ctx).await?.rename(from, to, ctx).await })
+    }
+
+    fn unlink<'a>(&'a self, path: &'a str, ctx: &'a VfsContext) -> VfsFuture<'a, ()> {
+        Box::pin(async move { self.vfs(ctx).await?.unlink(path, ctx).await })
+    }
+
+    fn rmdir<'a>(&'a self, path: &'a str, ctx: &'a VfsContext) -> VfsFuture<'a, ()> {
+        Box::pin(async move { self.vfs(ctx).await?.rmdir(path, ctx).await })
+    }
+
+    fn open<'a>(
+        &'a self,
+        path: &'a str,
+        mode: OpenMode,
+        ctx: &'a VfsContext,
+    ) -> VfsFuture<'a, FileHandle> {
+        Box::pin(async move { self.vfs(ctx).await?.open(path, mode, ctx).await })
+    }
+
+    fn read_at<'a>(
+        &'a self,
+        handle: FileHandle,
+        offset: u64,
+        buf: Vec<u8>,
+        ctx: &'a VfsContext,
+    ) -> VfsFuture<'a, (Vec<u8>, usize)> {
+        Box::pin(async move { self.vfs(ctx).await?.read_at(handle, offset, buf, ctx).await })
+    }
+
+    fn write_at<'a>(
+        &'a self,
+        handle: FileHandle,
+        offset: u64,
+        data: Vec<u8>,
+        ctx: &'a VfsContext,
+    ) -> VfsFuture<'a, usize> {
+        Box::pin(async move {
+            self.vfs(ctx)
+                .await?
+                .write_at(handle, offset, data, ctx)
+                .await
+        })
+    }
+
+    fn truncate<'a>(
+        &'a self,
+        handle: FileHandle,
+        len: u64,
+        ctx: &'a VfsContext,
+    ) -> VfsFuture<'a, ()> {
+        Box::pin(async move { self.vfs(ctx).await?.truncate(handle, len, ctx).await })
+    }
+
+    fn close<'a>(&'a self, handle: FileHandle, ctx: &'a VfsContext) -> VfsFuture<'a, ()> {
+        Box::pin(async move { self.vfs(ctx).await?.close(handle, ctx).await })
+    }
+
+    fn abort<'a>(&'a self, handle: FileHandle, ctx: &'a VfsContext) -> VfsFuture<'a, ()> {
+        Box::pin(async move { self.vfs(ctx).await?.abort(handle, ctx).await })
+    }
+}
+
+fn build_s3_vfs(options: &Object<'_>) -> Result<Arc<LazyS3Vfs>> {
     let bucket = required_nonempty_string(options, "bucket", "S3 mount")?;
     let prefix = get_optional::<String>(options, "prefix")?;
     let region = optional_nonempty_string(options, "region", "S3 mount")?;
@@ -1566,20 +1745,27 @@ fn build_s3_vfs(options: &Object<'_>) -> Result<Arc<tinysandbox::vfs::S3Vfs>> {
         .transpose()?;
     let config = parse_s3_config(options)?;
 
-    let client = build_s3_client(S3ClientOptions {
-        region,
-        endpoint_url,
-        force_path_style,
-        credentials,
-    })?;
-    let vfs = tinysandbox::vfs::S3Vfs::with_config(client, bucket, prefix.as_deref(), config)
-        .map_err(|err| {
+    tinysandbox::vfs::S3Vfs::validate_bucket_and_prefix(&bucket, prefix.as_deref()).map_err(
+        |err| {
             Error::new(
                 Status::InvalidArg,
                 format!("invalid S3 mount bucket or prefix: {err}"),
             )
-        })?;
-    Ok(Arc::new(vfs))
+        },
+    )?;
+
+    Ok(Arc::new(LazyS3Vfs {
+        options: S3ClientOptions {
+            region,
+            endpoint_url,
+            force_path_style,
+            credentials,
+        },
+        bucket,
+        prefix,
+        config,
+        inner: tokio::sync::OnceCell::new(),
+    }))
 }
 
 fn parse_s3_config(options: &Object<'_>) -> Result<tinysandbox::vfs::S3VfsConfig> {
@@ -1655,57 +1841,29 @@ fn validate_nonempty_string(value: String, name: &str, scope: &str) -> Result<St
     Ok(value)
 }
 
-fn build_s3_client(options: S3ClientOptions) -> Result<aws_sdk_s3::Client> {
-    let thread = std::thread::Builder::new()
-        .name("tinysandbox-s3-config".to_owned())
-        .spawn(move || -> std::result::Result<aws_sdk_s3::Client, String> {
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .map_err(|err| format!("could not create configuration runtime: {err}"))?;
-            runtime.block_on(async move {
-                let mut loader = aws_config::defaults(aws_config::BehaviorVersion::latest());
-                if let Some(region) = options.region {
-                    loader = loader.region(aws_sdk_s3::config::Region::new(region));
-                }
-                if let Some(credentials) = options.credentials {
-                    loader = loader.credentials_provider(aws_sdk_s3::config::Credentials::new(
-                        credentials.access_key_id,
-                        credentials.secret_access_key,
-                        credentials.session_token,
-                        None,
-                        "tinysandbox-node-s3-mount",
-                    ));
-                }
-                let shared_config = loader.load().await;
-                let mut service_config = aws_sdk_s3::config::Builder::from(&shared_config);
-                if let Some(endpoint_url) = options.endpoint_url {
-                    service_config = service_config.endpoint_url(endpoint_url);
-                }
-                if let Some(force_path_style) = options.force_path_style {
-                    service_config = service_config.force_path_style(force_path_style);
-                }
-                Ok(aws_sdk_s3::Client::from_conf(service_config.build()))
-            })
-        })
-        .map_err(|err| {
-            Error::new(
-                Status::GenericFailure,
-                format!("could not start S3 mount configuration: {err}"),
-            )
-        })?;
-
-    match thread.join() {
-        Ok(Ok(client)) => Ok(client),
-        Ok(Err(message)) => Err(Error::new(
-            Status::GenericFailure,
-            format!("could not configure S3 mount: {message}"),
-        )),
-        Err(_) => Err(Error::new(
-            Status::GenericFailure,
-            "could not configure S3 mount: configuration worker panicked".to_owned(),
-        )),
+async fn build_s3_client(options: &S3ClientOptions) -> aws_sdk_s3::Client {
+    let mut loader = aws_config::defaults(aws_config::BehaviorVersion::latest());
+    if let Some(region) = &options.region {
+        loader = loader.region(aws_sdk_s3::config::Region::new(region.clone()));
     }
+    if let Some(credentials) = &options.credentials {
+        loader = loader.credentials_provider(aws_sdk_s3::config::Credentials::new(
+            credentials.access_key_id.clone(),
+            credentials.secret_access_key.clone(),
+            credentials.session_token.clone(),
+            None,
+            "tinysandbox-node-s3-mount",
+        ));
+    }
+    let shared_config = loader.load().await;
+    let mut service_config = aws_sdk_s3::config::Builder::from(&shared_config);
+    if let Some(endpoint_url) = &options.endpoint_url {
+        service_config = service_config.endpoint_url(endpoint_url.clone());
+    }
+    if let Some(force_path_style) = options.force_path_style {
+        service_config = service_config.force_path_style(force_path_style);
+    }
+    aws_sdk_s3::Client::from_conf(service_config.build())
 }
 
 #[cfg(unix)]

@@ -2618,14 +2618,19 @@ mod tests {
         use crate::sandbox::control::ExecutionControl;
         use crate::sandbox::pools::{PoolCapacity, Pools};
         use crate::sandbox::{Arc, Limits};
-        use crate::vfs::InMemoryVfs;
-        use std::collections::BTreeSet;
+        use crate::vfs::{InMemoryVfs, MountedVfs, Vfs};
+        use std::collections::{BTreeMap, BTreeSet};
         use std::time::Duration;
 
+        let mut mounts = BTreeMap::new();
+        mounts.insert(
+            "workspace".to_owned(),
+            Arc::new(InMemoryVfs::default()) as Arc<dyn Vfs>,
+        );
         Fs::scoped(
-            Arc::new(InMemoryVfs::default()),
+            Arc::new(MountedVfs::new(mounts).unwrap()),
             Arc::new(BTreeSet::new()),
-            "/".to_owned(),
+            "/workspace".to_owned(),
             ExecutionControl::new(Limits {
                 wall_time: Duration::ZERO,
                 ..Limits::default()

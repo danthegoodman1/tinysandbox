@@ -770,7 +770,7 @@ By default, a sandbox has one in-memory `workspace` mount and starts with
 ```rust ignore
 let sandbox = Sandbox::builder()
     .mount("workspace", LocalVfs::new("/srv/job/workspace")?)
-    .mount("input", S3Vfs::new(client, "agent-inputs", Some("job-42"))?)
+    .mount_async("input", S3Vfs::new(client, "agent-inputs", Some("job-42"))?)
     .cwd("/workspace")
     .build();
 ```
@@ -950,7 +950,7 @@ async fn run_with_client(client: Client) -> Result<(), Box<dyn std::error::Error
     let vfs = S3Vfs::new(client, "agent-workspaces", Some("tenant-42/jobs/current"))?;
     let sandbox = Sandbox::builder()
         .clear_mounts()
-        .mount("workspace", vfs)
+        .mount_async("workspace", vfs)
         .cwd("/workspace")
         .build();
 
@@ -968,7 +968,10 @@ async fn run_read_only(client: Client) -> Result<(), Box<dyn std::error::Error>>
         Some("tenant-42/jobs/current"),
         S3VfsConfig::read_only(),
     )?;
-    let sandbox = Sandbox::builder().clear_mounts().mount("input", vfs).build();
+    let sandbox = Sandbox::builder()
+        .clear_mounts()
+        .mount_async("input", vfs)
+        .build();
     println!("{}", sandbox.exec("cat /input/spec.md").await.stdout);
     Ok(())
 }

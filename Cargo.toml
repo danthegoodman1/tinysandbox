@@ -40,7 +40,7 @@ wasmtime = { version = "46.0.1", default-features = false, features = ["cranelif
 [features]
 default = ["js"]
 js = ["dep:base64"]
-s3 = ["dep:aws-sdk-s3", "tokio/rt-multi-thread"]
+s3 = ["dep:aws-sdk-s3"]
 
 [[example]]
 name = "js_scripts"

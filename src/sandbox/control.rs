@@ -133,8 +133,15 @@ impl std::fmt::Debug for HostContext {
             .finish()
     }
 }
+impl Default for HostContext {
+    fn default() -> Self {
+        Self::unscoped()
+    }
+}
+
 impl HostContext {
-    pub(crate) fn unscoped() -> Self {
+    /// Returns a context with no deadline and no enclosing execution.
+    pub fn unscoped() -> Self {
         Self {
             cancellation: Arc::new(CancellationState::default()),
             parent: None,

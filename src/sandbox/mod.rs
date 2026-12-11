@@ -55,7 +55,10 @@ use crate::shell::{
     RedirectTarget, SimpleCommand,
 };
 use crate::vfs::mount::validate_mount_name;
-use crate::vfs::{Errno, FileType, InMemoryVfs, Metadata, MountedVfs, Vfs, VfsError, VfsStats};
+use crate::vfs::{
+    AsyncVfs, Errno, FileType, InMemoryVfs, Metadata, MountEntry, MountedVfs, Vfs, VfsError,
+    VfsStats,
+};
 
 pub use command::{
     BoxAsyncRead, BoxAsyncWrite, Command, CommandContext, CommandFuture, CommandResult, Limits,
@@ -147,7 +150,7 @@ impl ShellBuiltin {
 /// In-process shell sandbox backed by a virtual filesystem.
 pub struct Sandbox {
     host_fs: Fs,
-    vfs: Arc<dyn Vfs>,
+    vfs: Arc<MountedVfs>,
     commands: Arc<BTreeMap<String, RegisteredCommand>>,
     command_names: Arc<BTreeSet<String>>,
     #[cfg(feature = "js")]
@@ -165,7 +168,7 @@ pub struct Sandbox {
 
 /// Builder for [`Sandbox`].
 pub struct SandboxBuilder {
-    mounts: BTreeMap<String, Arc<dyn Vfs>>,
+    mounts: BTreeMap<String, MountEntry>,
     commands: BTreeMap<String, RegisteredCommand>,
     #[cfg(feature = "js")]
     js_globals: Vec<(String, Arc<dyn JsGlobal>)>,
@@ -186,9 +189,17 @@ impl Sandbox {
         SandboxBuilder::new()
     }
 
-    /// Returns the shared VFS backing this sandbox.
+    /// Returns the shared synchronous VFS view backing this sandbox.
+    ///
+    /// Prefer [`Sandbox::fs`] or [`Sandbox::async_vfs`] when the sandbox
+    /// includes asynchronous mounts such as `S3Vfs`.
     pub fn vfs(&self) -> Arc<dyn Vfs> {
-        Arc::clone(&self.vfs)
+        Arc::clone(&self.vfs) as Arc<dyn Vfs>
+    }
+
+    /// Returns the shared asynchronous VFS backing this sandbox.
+    pub fn async_vfs(&self) -> Arc<dyn AsyncVfs> {
+        Arc::clone(&self.vfs) as Arc<dyn AsyncVfs>
     }
 
     /// Returns an async filesystem facade rooted at the sandbox's base cwd.
@@ -312,10 +323,23 @@ impl Sandbox {
         )
     }
 
-    /// Returns aggregate sandbox statistics.
+    /// Returns aggregate sandbox statistics from synchronous mounts.
     pub fn stats(&self) -> SandboxStats {
         SandboxStats {
-            vfs: self.vfs.stats().and_then(Result::ok),
+            vfs: Vfs::stats(self.vfs.as_ref()).and_then(Result::ok),
+            commands_run: self.commands_run.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Returns aggregate sandbox statistics across both synchronous and
+    /// asynchronous mounts.
+    pub async fn stats_async(&self) -> SandboxStats {
+        SandboxStats {
+            vfs: self
+                .vfs
+                .stats_async(&HostContext::unscoped())
+                .await
+                .and_then(Result::ok),
             commands_run: self.commands_run.load(Ordering::Relaxed),
         }
     }
@@ -1005,7 +1029,7 @@ impl SandboxBuilder {
         let mut mounts = BTreeMap::new();
         mounts.insert(
             "workspace".to_owned(),
-            Arc::new(InMemoryVfs::default()) as Arc<dyn Vfs>,
+            MountEntry::Sync(Arc::new(InMemoryVfs::default()) as Arc<dyn Vfs>),
         );
         Self {
             mounts,
@@ -1024,25 +1048,47 @@ impl SandboxBuilder {
         }
     }
 
-    /// Adds or replaces a top-level mount with a concrete VFS implementation.
+    /// Adds or replaces a top-level mount with a concrete synchronous VFS implementation.
     pub fn mount(mut self, name: impl Into<String>, vfs: impl Vfs + 'static) -> Self {
         let name = name.into();
         assert!(
             validate_mount_name(&name).is_ok(),
             "SandboxBuilder::mount requires a non-reserved single path component"
         );
-        self.mounts.insert(name, Arc::new(vfs));
+        self.mounts.insert(name, MountEntry::Sync(Arc::new(vfs)));
         self
     }
 
-    /// Adds or replaces a top-level mount with a shared VFS trait object.
+    /// Adds or replaces a top-level mount with a shared synchronous VFS trait object.
     pub fn mount_arc(mut self, name: impl Into<String>, vfs: Arc<dyn Vfs>) -> Self {
         let name = name.into();
         assert!(
             validate_mount_name(&name).is_ok(),
             "SandboxBuilder::mount_arc requires a non-reserved single path component"
         );
-        self.mounts.insert(name, vfs);
+        self.mounts.insert(name, MountEntry::Sync(vfs));
+        self
+    }
+
+    /// Adds or replaces a top-level mount with a concrete asynchronous VFS implementation.
+    pub fn mount_async(mut self, name: impl Into<String>, vfs: impl AsyncVfs + 'static) -> Self {
+        let name = name.into();
+        assert!(
+            validate_mount_name(&name).is_ok(),
+            "SandboxBuilder::mount_async requires a non-reserved single path component"
+        );
+        self.mounts.insert(name, MountEntry::Async(Arc::new(vfs)));
+        self
+    }
+
+    /// Adds or replaces a top-level mount with a shared asynchronous VFS trait object.
+    pub fn mount_async_arc(mut self, name: impl Into<String>, vfs: Arc<dyn AsyncVfs>) -> Self {
+        let name = name.into();
+        assert!(
+            validate_mount_name(&name).is_ok(),
+            "SandboxBuilder::mount_async_arc requires a non-reserved single path component"
+        );
+        self.mounts.insert(name, MountEntry::Async(vfs));
         self
     }
 
@@ -1230,8 +1276,9 @@ impl SandboxBuilder {
         #[cfg(feature = "js")]
         let js_prelude = Arc::<str>::from(self.js_prelude.unwrap_or_default());
         let command_names = Arc::new(self.commands.keys().cloned().collect());
-        let vfs: Arc<dyn Vfs> = Arc::new(
-            MountedVfs::new(self.mounts).expect("SandboxBuilder validates mount names eagerly"),
+        let vfs = Arc::new(
+            MountedVfs::new_mixed(self.mounts)
+                .expect("SandboxBuilder validates mount names eagerly"),
         );
         let pools = self.pools.unwrap_or_else(Pools::shared);
         let host_fs = Fs::new(
