@@ -29,7 +29,6 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::task::Poll;
-use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
@@ -57,7 +56,6 @@ const QUICKJS_CWASM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/quickjs.c
 const WASM_PAGE_BYTES: usize = 64 * 1024;
 const QUICKJS_INITIAL_MEMORY_PAGES: u32 = 19;
 const MAX_HOST_READ_BYTES: usize = 16 * 1024 * 1024;
-const QUICKJS_HOST_THREAD_STACK_BYTES: usize = 16 * 1024 * 1024;
 const OUTPUT_CHUNK_BYTES: usize = 16 * 1024;
 const OUTPUT_CHANNEL_CAPACITY: usize = 8;
 const COPY_CHUNK_BYTES: usize = 64 * 1024;
@@ -116,6 +114,7 @@ fn js_command(ctx: CommandContext) -> CommandFuture {
 
         let (output, mut chunks) = mpsc::channel::<OutputChunk>(OUTPUT_CHANNEL_CAPACITY);
         let output_error: Arc<Mutex<Option<std::io::Error>>> = Arc::new(Mutex::new(None));
+        let pools = Arc::clone(fs.pools());
         let config = JsRunConfig {
             invocation,
             env,
@@ -142,14 +141,10 @@ fn js_command(ctx: CommandContext) -> CommandFuture {
         };
 
         let (finished, result) = oneshot::channel();
-        if let Err(err) = thread::Builder::new()
-            .name("tinysandbox-js-runtime".to_owned())
-            .stack_size(QUICKJS_HOST_THREAD_STACK_BYTES)
-            .spawn(move || {
-                let _permit = permit;
-                let _ = finished.send(run_quickjs(config));
-            })
-        {
+        if let Err(err) = pools.spawn_js_worker(Box::new(move || {
+            let _permit = permit;
+            let _ = finished.send(run_quickjs(config));
+        })) {
             let _ = stderr
                 .write_all(format!("js: failed to start runtime thread: {err}\n").as_bytes())
                 .await;
@@ -349,6 +344,7 @@ fn run_quickjs_inner(
         return Err(Trap::Interrupt.into());
     }
     let compiled = compiled_runtime()?;
+    let _epoch_guard = crate::wasm::activate_epoch_ticker()?;
     if invocation.code.len() > limits.source_bytes {
         return Err(wasmtime::Error::msg(format!(
             "script source exceeded limit of {} bytes",
@@ -387,9 +383,7 @@ fn run_quickjs_inner(
         &mut store,
         MemoryType::new(QUICKJS_INITIAL_MEMORY_PAGES, Some(max_pages as u32)),
     )?;
-    let mut linker = Linker::new(&compiled.engine);
-    define_tinysandbox_imports(&mut linker)?;
-    define_wasi_imports(&mut linker)?;
+    let mut linker = compiled.linker.clone();
     linker.define(&mut store, "env", "memory", memory)?;
     let instance = linker.instantiate(&mut store, &compiled.module)?;
     let memory = instance
@@ -649,6 +643,7 @@ fn epoch_ticks(wall_time: Duration) -> u64 {
 struct CompiledRuntime {
     engine: Engine,
     module: Module,
+    linker: Linker<HostState>,
 }
 
 static RUNTIME: OnceLock<wasmtime::Result<CompiledRuntime>> = OnceLock::new();
@@ -658,7 +653,14 @@ fn compiled_runtime() -> wasmtime::Result<&'static CompiledRuntime> {
         .get_or_init(|| {
             let engine = crate::wasm::engine()?.clone();
             let module = load_module(&engine)?;
-            Ok(CompiledRuntime { engine, module })
+            let mut linker = Linker::new(&engine);
+            define_tinysandbox_imports(&mut linker)?;
+            define_wasi_imports(&mut linker)?;
+            Ok(CompiledRuntime {
+                engine,
+                module,
+                linker,
+            })
         })
         .as_ref()
         .map_err(|err| wasmtime::Error::msg(err.to_string()))
@@ -2310,13 +2312,14 @@ mod tests {
         let threads = (0..8)
             .map(|_| {
                 let barrier = barrier.clone();
-                thread::spawn(move || {
+                std::thread::spawn(move || {
                     barrier.wait();
                     compiled_runtime().expect("initialize runtime")
                 })
             })
             .collect::<Vec<_>>();
         let runtime = compiled_runtime().expect("shared runtime");
+        let _epoch_guard = crate::wasm::activate_epoch_ticker().expect("activate epoch ticker");
         for thread in threads {
             let initialized = thread.join().expect("initialization did not panic");
             assert!(std::ptr::eq(initialized, runtime));
@@ -2341,7 +2344,7 @@ mod tests {
             .expect("export");
         let started = Instant::now();
         loop {
-            thread::sleep(EPOCH_TICK);
+            std::thread::sleep(EPOCH_TICK);
             if let Err(error) = run.call(&mut store, ()) {
                 assert!(is_epoch_timeout(&error), "{error}");
                 break;

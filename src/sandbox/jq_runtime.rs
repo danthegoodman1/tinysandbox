@@ -1,22 +1,22 @@
 //! Capability-free jq guest with bounded linear memory and engine interruption.
 
+use std::collections::VecDeque;
 use std::io;
-use std::sync::Arc;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use tokio::sync::mpsc;
+use tokio::sync::Notify;
 use wasmtime::{
-    Caller, Engine, Linker, Memory, Module, ResourceLimiter, Store, Trap, UpdateDeadline,
+    Caller, Engine, InstancePre, Linker, Memory, Module, ResourceLimiter, Store, Trap,
+    UpdateDeadline,
 };
 
 use super::command::{CommandResult, Limits};
 use super::control::ExecutionControl;
 use super::fs::STREAM_CHUNK_BYTES;
 use super::jq_protocol::{JqInputSource, JqOptions, JqRequest};
-use crate::wasm::EPOCH_TICK;
-pub(crate) const WORKER_STACK_BYTES: usize = 16 * 1024 * 1024;
+
 const JQ_WASM: &[u8] = include_bytes!("../../assets/jq.wasm");
 /// Machine code for [`JQ_WASM`], produced by `build.rs` for this target.
 #[cfg(jq_precompiled)]
@@ -28,9 +28,121 @@ pub(crate) enum JqStreamMessage {
     Done(CommandResult),
 }
 
+struct StreamShared {
+    state: Mutex<StreamInner>,
+    space_available: Condvar,
+    item_available: Notify,
+    cancelled: AtomicBool,
+}
+
+struct StreamInner {
+    queue: VecDeque<JqStreamMessage>,
+    capacity: usize,
+    sender_closed: bool,
+    receiver_closed: bool,
+}
+
+pub(crate) struct JqStreamTx {
+    shared: Arc<StreamShared>,
+}
+
+pub(crate) struct JqStreamRx {
+    shared: Arc<StreamShared>,
+}
+
+#[derive(Clone)]
+pub(crate) struct JqStreamCancel {
+    shared: Arc<StreamShared>,
+}
+
+/// Creates a bounded sync-producer / async-consumer stream channel with
+/// condvar-based backpressure and instant cancellation wakeup (no Tokio runtime
+/// needed on the worker thread).
+pub(crate) fn stream_channel(capacity: usize) -> (JqStreamTx, JqStreamRx, JqStreamCancel) {
+    let shared = Arc::new(StreamShared {
+        state: Mutex::new(StreamInner {
+            queue: VecDeque::with_capacity(capacity.max(1)),
+            capacity: capacity.max(1),
+            sender_closed: false,
+            receiver_closed: false,
+        }),
+        space_available: Condvar::new(),
+        item_available: Notify::new(),
+        cancelled: AtomicBool::new(false),
+    });
+    (
+        JqStreamTx {
+            shared: Arc::clone(&shared),
+        },
+        JqStreamRx {
+            shared: Arc::clone(&shared),
+        },
+        JqStreamCancel { shared },
+    )
+}
+
+impl JqStreamCancel {
+    pub(crate) fn cancel(&self) {
+        self.shared.cancelled.store(true, Ordering::Release);
+        // Acquire the mutex briefly so a sender checking `cancelled` before
+        // `wait_timeout` cannot miss this wakeup.
+        let _guard = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.shared.space_available.notify_all();
+    }
+
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.shared.cancelled.load(Ordering::Acquire)
+    }
+}
+
+impl JqStreamTx {
+    fn send(&self, message: JqStreamMessage, deadline: Instant) -> wasmtime::Result<bool> {
+        send_shared(&self.shared, message, deadline)
+    }
+}
+
+impl Drop for JqStreamTx {
+    fn drop(&mut self) {
+        let mut guard = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.sender_closed = true;
+        drop(guard);
+        self.shared.item_available.notify_one();
+    }
+}
+
+impl JqStreamRx {
+    pub(crate) async fn recv(&mut self) -> Option<JqStreamMessage> {
+        loop {
+            let mut notified = std::pin::pin!(self.shared.item_available.notified());
+            notified.as_mut().enable();
+            {
+                let mut guard = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(message) = guard.queue.pop_front() {
+                    drop(guard);
+                    self.shared.space_available.notify_one();
+                    return Some(message);
+                }
+                if guard.sender_closed {
+                    return None;
+                }
+            }
+            notified.await;
+        }
+    }
+}
+
+impl Drop for JqStreamRx {
+    fn drop(&mut self) {
+        let mut guard = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.receiver_closed = true;
+        drop(guard);
+        self.shared.space_available.notify_all();
+    }
+}
+
 struct CompiledRuntime {
     engine: Engine,
-    module: Module,
+    instance_pre: InstancePre<State>,
 }
 
 static RUNTIME: OnceLock<wasmtime::Result<CompiledRuntime>> = OnceLock::new();
@@ -40,7 +152,13 @@ fn compiled_runtime() -> wasmtime::Result<&'static CompiledRuntime> {
         .get_or_init(|| {
             let engine = crate::wasm::engine()?.clone();
             let module = load_module(&engine)?;
-            Ok(CompiledRuntime { engine, module })
+            let mut linker = Linker::new(&engine);
+            define_imports(&mut linker)?;
+            let instance_pre = linker.instantiate_pre(&module)?;
+            Ok(CompiledRuntime {
+                engine,
+                instance_pre,
+            })
         })
         .as_ref()
         .map_err(|err| wasmtime::Error::msg(err.to_string()))
@@ -59,19 +177,17 @@ fn load_module(engine: &Engine) -> wasmtime::Result<Module> {
 
 struct State {
     inputs: Vec<Vec<u8>>,
-    output: mpsc::Sender<JqStreamMessage>,
+    output: Arc<StreamShared>,
     deadline: Instant,
-    cancelled: Arc<AtomicBool>,
     memory_limit: usize,
     peak_memory: usize,
     control: Option<Arc<ExecutionControl>>,
     memory_exceeded: bool,
-    io_runtime: OnceLock<tokio::runtime::Runtime>,
 }
 
 impl State {
     fn checkpoint(&self) -> wasmtime::Result<()> {
-        if self.cancelled.load(Ordering::Acquire) || Instant::now() >= self.deadline {
+        if self.output.cancelled.load(Ordering::Acquire) || Instant::now() >= self.deadline {
             Err(Trap::Interrupt.into())
         } else {
             Ok(())
@@ -121,60 +237,40 @@ impl ResourceLimiter for State {
 pub(crate) fn run(
     options: JqOptions,
     inputs: Vec<JqInputSource>,
-    output: mpsc::Sender<JqStreamMessage>,
+    output: JqStreamTx,
     deadline: Instant,
-    cancelled: Arc<AtomicBool>,
+    cancel: JqStreamCancel,
     limits: Limits,
     control: Option<Arc<ExecutionControl>>,
 ) {
-    let result = run_inner(
-        options,
-        inputs,
-        &output,
-        deadline,
-        Arc::clone(&cancelled),
-        limits,
-        control,
-    );
+    let result = run_inner(options, inputs, &output, deadline, cancel, limits, control);
     let (result, error) = match result {
         Ok(result) => result,
         Err(err) => (CommandResult::new(5), Some(format!("jq: {err}\n"))),
     };
-    let io_runtime = OnceLock::new();
     if let Some(error) = error {
-        let _ = send(
-            &output,
-            JqStreamMessage::Stderr(error.into_bytes()),
-            deadline,
-            &cancelled,
-            &io_runtime,
-        );
+        let _ = output.send(JqStreamMessage::Stderr(error.into_bytes()), deadline);
     }
     // Delivery is bounded by the same deadline as the output, so a consumer that
     // stalls past it never sees this. The caller reads that silence as the
     // cancellation it is.
-    let _ = send(
-        &output,
-        JqStreamMessage::Done(result),
-        deadline,
-        &cancelled,
-        &io_runtime,
-    );
+    let _ = output.send(JqStreamMessage::Done(result), deadline);
 }
 
 fn run_inner(
     options: JqOptions,
     inputs: Vec<JqInputSource>,
-    output: &mpsc::Sender<JqStreamMessage>,
+    output: &JqStreamTx,
     deadline: Instant,
-    cancelled: Arc<AtomicBool>,
+    cancel: JqStreamCancel,
     limits: Limits,
     control: Option<Arc<ExecutionControl>>,
 ) -> wasmtime::Result<(CommandResult, Option<String>)> {
-    if cancelled.load(Ordering::Acquire) || Instant::now() >= deadline {
+    if cancel.is_cancelled() || Instant::now() >= deadline {
         return Ok((CommandResult::new(124), None));
     }
     let runtime = compiled_runtime()?;
+    let _epoch_guard = crate::wasm::activate_epoch_ticker()?;
     let request = JqRequest {
         options,
         paths: inputs.iter().map(|source| source.path.clone()).collect(),
@@ -191,14 +287,12 @@ fn run_inner(
         &runtime.engine,
         State {
             inputs,
-            output: output.clone(),
+            output: Arc::clone(&output.shared),
             deadline,
-            cancelled,
             memory_limit: limits.jq_memory_bytes,
             peak_memory: 0,
             control,
             memory_exceeded: false,
-            io_runtime: OnceLock::new(),
         },
     );
     store.limiter(|state| state);
@@ -209,11 +303,9 @@ fn run_inner(
         store.data().checkpoint()?;
         Ok(UpdateDeadline::Continue(1))
     });
-    let mut linker = Linker::new(&runtime.engine);
-    define_imports(&mut linker)?;
     let result = (|| {
         store.data().checkpoint()?;
-        let instance = linker.instantiate(&mut store, &runtime.module)?;
+        let instance = runtime.instance_pre.instantiate(&mut store)?;
         let run = instance.get_typed_func::<(), i32>(&mut store, "run")?;
         run.call(&mut store, ())
     })();
@@ -262,46 +354,42 @@ fn memory(caller: &mut Caller<'_, State>) -> wasmtime::Result<Memory> {
         .ok_or_else(|| wasmtime::Error::msg("jq guest did not export memory"))
 }
 
-fn send(
-    output: &mpsc::Sender<JqStreamMessage>,
+fn send_shared(
+    shared: &Arc<StreamShared>,
     message: JqStreamMessage,
     deadline: Instant,
-    cancelled: &AtomicBool,
-    io_runtime: &OnceLock<tokio::runtime::Runtime>,
 ) -> wasmtime::Result<bool> {
-    let message = match output.try_send(message) {
-        Ok(()) => return Ok(true),
-        Err(mpsc::error::TrySendError::Closed(_)) => return Ok(false),
-        Err(mpsc::error::TrySendError::Full(message)) => message,
-    };
-    // Host backpressure is also bounded by the deadline. A receiver may remain
-    // alive without polling, so blocking_send alone could pin a worker forever.
-    // This timer has its own driver: it works even if the caller stops polling.
-    if io_runtime.get().is_none() {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_time()
-            .build()?;
-        let _ = io_runtime.set(runtime);
+    let mut guard = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        if guard.receiver_closed {
+            return Ok(false);
+        }
+        if guard.queue.len() < guard.capacity {
+            guard.queue.push_back(message);
+            drop(guard);
+            shared.item_available.notify_one();
+            return Ok(true);
+        }
+        if shared.cancelled.load(Ordering::Acquire) {
+            return Err(Trap::Interrupt.into());
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(Trap::Interrupt.into());
+        }
+        let (next_guard, timeout) = shared
+            .space_available
+            .wait_timeout(guard, remaining)
+            .unwrap_or_else(|e| e.into_inner());
+        guard = next_guard;
+        if timeout.timed_out()
+            && guard.queue.len() >= guard.capacity
+            && !guard.receiver_closed
+            && Instant::now() >= deadline
+        {
+            return Err(Trap::Interrupt.into());
+        }
     }
-    io_runtime
-        .get()
-        .expect("initialized above")
-        .block_on(async {
-            loop {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() || cancelled.load(Ordering::Acquire) {
-                    return Err(Trap::Interrupt.into());
-                }
-                match tokio::time::timeout(remaining.min(EPOCH_TICK), output.reserve()).await {
-                    Ok(Ok(permit)) => {
-                        permit.send(message);
-                        return Ok(true);
-                    }
-                    Ok(Err(_)) => return Ok(false),
-                    Err(_) => {}
-                }
-            }
-        })
 }
 
 fn transfer_range(ptr: i32, len: i32) -> wasmtime::Result<std::ops::Range<usize>> {
@@ -377,19 +465,11 @@ fn define_imports(linker: &mut Linker<State>) -> wasmtime::Result<()> {
                 _ => return Err(wasmtime::Error::msg("invalid jq output stream")),
             };
             let state = caller.data();
-            Ok(
-                if send(
-                    &state.output,
-                    message,
-                    state.deadline,
-                    &state.cancelled,
-                    &state.io_runtime,
-                )? {
-                    len
-                } else {
-                    -1
-                },
-            )
+            Ok(if send_shared(&state.output, message, state.deadline)? {
+                len
+            } else {
+                -1
+            })
         },
     )?;
     linker.func_wrap(
@@ -409,6 +489,8 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
+    const WORKER_STACK_BYTES: usize = 16 * 1024 * 1024;
+
     #[cfg(jq_precompiled)]
     #[test]
     fn embedded_artifact_matches_the_runtime_engine() {
@@ -424,9 +506,8 @@ mod tests {
 
     #[tokio::test]
     async fn cancellation_interrupts_an_entered_guest_and_releases_its_worker() {
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let worker_cancelled = Arc::clone(&cancelled);
-        let (output, mut receiver) = mpsc::channel(4);
+        let (output, mut receiver, cancel) = stream_channel(4);
+        let worker_cancel = cancel.clone();
         let options = parse_jq_args(vec![
             "-nr".into(),
             "\"ready\", (reduce range(0;1000000000) as $i (0; .))".into(),
@@ -440,7 +521,7 @@ mod tests {
                     Vec::new(),
                     output,
                     Instant::now() + Duration::from_secs(60),
-                    worker_cancelled,
+                    worker_cancel,
                     Limits::default(),
                     None,
                 );
@@ -451,13 +532,13 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(matches!(first, JqStreamMessage::Stdout(ref bytes) if bytes == b"ready\n"));
-        cancelled.store(true, Ordering::Release);
+        cancel.cancel();
         let done = tokio::time::timeout(Duration::from_secs(1), receiver.recv())
             .await
             .expect("engine must interrupt the running evaluator, not just return a timeout")
             .unwrap();
         assert!(matches!(done, JqStreamMessage::Done(result) if result.exit_code == 124));
-        // Channel closes only when all sender clones and the Store have dropped.
+        // Channel closes only when the sender and Store have dropped.
         assert!(
             tokio::time::timeout(Duration::from_secs(1), receiver.recv())
                 .await
@@ -477,7 +558,7 @@ mod tests {
     #[test]
     fn a_live_but_unpolled_output_receiver_cannot_pin_the_worker() {
         compiled_runtime().unwrap();
-        let (output, _unpolled_receiver) = mpsc::channel(4);
+        let (output, _unpolled_receiver, cancel) = stream_channel(4);
         let (finished, received) = std::sync::mpsc::channel();
         let worker = std::thread::Builder::new()
             .stack_size(WORKER_STACK_BYTES)
@@ -489,7 +570,7 @@ mod tests {
                     Vec::new(),
                     output,
                     Instant::now() + Duration::from_millis(100),
-                    Arc::new(AtomicBool::new(false)),
+                    cancel,
                     Limits::default(),
                     None,
                 );

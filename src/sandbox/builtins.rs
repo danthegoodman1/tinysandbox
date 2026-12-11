@@ -18,15 +18,15 @@ use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
 use std::io;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use regex::{Captures, Regex, RegexBuilder};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::mpsc;
 
-use super::jq_protocol::{JqInputSource, parse_jq_args};
-use super::jq_runtime::{self, JqStreamMessage};
+use super::jq_protocol::{
+    JqInputSource, JqJsonDepthError, parse_jq_args, validate_jq_json_nesting,
+};
+use super::jq_runtime::{self, JqStreamCancel, JqStreamMessage};
 use crate::sandbox::command::{
     BoxAsyncRead, BoxAsyncWrite, Command, CommandContext, CommandFuture, CommandResult,
 };
@@ -35,7 +35,6 @@ use crate::vfs::{DirEntry, Errno, FileType, Metadata, OpenMode, VfsError};
 
 const MAX_STREAM_LINE_BYTES: usize = 1024 * 1024;
 const LINE_TOO_LONG: &str = "line too long";
-const MAX_JQ_JSON_NESTING: usize = 1024;
 // Independent from JS admission: each isolated evaluator retains its slot
 // until its worker exits. Collect bounded stdin before
 // admission so a queued downstream jq can drain an admitted producer's pipe.
@@ -99,12 +98,12 @@ struct CatState {
 }
 
 struct JqCancelOnDrop {
-    cancelled: Arc<AtomicBool>,
+    cancel: JqStreamCancel,
 }
 
 impl Drop for JqCancelOnDrop {
     fn drop(&mut self) {
-        self.cancelled.store(true, Ordering::Relaxed);
+        self.cancel.cancel();
     }
 }
 
@@ -113,17 +112,6 @@ enum JqInputError {
     Vfs { path: String, err: VfsError },
     Read { path: String, err: io::Error },
     JsonDepth { path: String, err: JqJsonDepthError },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct JqJsonDepthError {
-    max: usize,
-}
-
-impl std::fmt::Display for JqJsonDepthError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "JSON nesting exceeds maximum depth {}", self.max)
-    }
 }
 
 fn cat_transform(data: &[u8], flags: &CatFlags, state: &mut CatState, out: &mut Vec<u8>) {
@@ -413,27 +401,23 @@ fn jq_cmd(ctx: CommandContext) -> CommandFuture {
         if fs.checkpoint().await.is_err() {
             return CommandResult::new(124);
         }
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let _cancel_on_drop = JqCancelOnDrop {
-            cancelled: Arc::clone(&cancelled),
-        };
-        if fs.checkpoint().await.is_err() {
-            return CommandResult::new(124);
-        }
         let deadline = fs
             .remaining_wall_time()
             .or(Some(limits.wall_time))
             .and_then(|remaining| Instant::now().checked_add(remaining))
             .unwrap_or_else(Instant::now);
-        let (tx, mut rx) = mpsc::channel(4);
+        let (tx, mut rx, cancel) = jq_runtime::stream_channel(8);
+        let _cancel_on_drop = JqCancelOnDrop {
+            cancel: cancel.clone(),
+        };
+        if fs.checkpoint().await.is_err() {
+            return CommandResult::new(124);
+        }
         let control = fs.execution_control();
-        let worker = std::thread::Builder::new()
-            .name("tinysandbox-jq".into())
-            .stack_size(jq_runtime::WORKER_STACK_BYTES)
-            .spawn(move || {
-                let _permit = permit;
-                jq_runtime::run(options, inputs, tx, deadline, cancelled, limits, control);
-            });
+        let worker = fs.pools().spawn_jq_worker(Box::new(move || {
+            let _permit = permit;
+            jq_runtime::run(options, inputs, tx, deadline, cancel, limits, control);
+        }));
         if let Err(err) = worker {
             let _ = stderr
                 .write_all(format!("jq: could not start worker: {err}\n").as_bytes())
@@ -1566,52 +1550,6 @@ fn push_jq_input(
         err,
     })?;
     inputs.push(JqInputSource { path, data });
-    Ok(())
-}
-
-fn validate_jq_json_nesting(data: &[u8]) -> Result<(), JqJsonDepthError> {
-    let mut depth = 0usize;
-    let mut in_string = false;
-    let mut escaped = false;
-    let mut in_comment = false;
-
-    for &byte in data {
-        if in_comment {
-            if byte == b'\n' {
-                in_comment = false;
-            }
-            continue;
-        }
-
-        if in_string {
-            if escaped {
-                escaped = false;
-                continue;
-            }
-            match byte {
-                b'\\' => escaped = true,
-                b'"' => in_string = false,
-                _ => {}
-            }
-            continue;
-        }
-
-        match byte {
-            b'"' => in_string = true,
-            b'#' => in_comment = true,
-            b'[' | b'{' => {
-                depth += 1;
-                if depth > MAX_JQ_JSON_NESTING {
-                    return Err(JqJsonDepthError {
-                        max: MAX_JQ_JSON_NESTING,
-                    });
-                }
-            }
-            b']' | b'}' => depth = depth.saturating_sub(1),
-            _ => {}
-        }
-    }
-
     Ok(())
 }
 

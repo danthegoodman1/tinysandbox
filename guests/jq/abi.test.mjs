@@ -39,7 +39,7 @@ function run(filter, data = [], overrides = {}) {
     },
   });
   const code = instance.exports.run();
-  return { code, stdout: Buffer.concat(chunks[1]).toString(), stderr: Buffer.concat(chunks[2]).toString(), maxRead, maxWrite };
+  return { code, stdout: Buffer.concat(chunks[1]).toString(), stderr: Buffer.concat(chunks[2]).toString(), maxRead, maxWrite, stdoutWrites: chunks[1].length };
 }
 
 test('the guest exposes only the explicit ABI and no WASI capability', () => {
@@ -81,4 +81,11 @@ test('clock and local time behavior are explicit', () => {
 
 test('the evaluator cannot see the host process environment', () => {
   assert.equal(run('env').stdout, '{}\n');
+});
+
+test('streaming output flushes the first value and batches subsequent values', () => {
+  const result = run('range(0; 1000)');
+  assert.equal(result.code, 0);
+  assert.equal(result.stdout.trim().split('\n').length, 1000);
+  assert.ok(result.stdoutWrites <= 4, `expected batched writes, got ${result.stdoutWrites}`);
 });

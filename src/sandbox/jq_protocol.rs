@@ -1,5 +1,66 @@
 //! Shared, data-only host/guest jq configuration and CLI parsing.
+use std::fmt;
+
 use serde::{Deserialize, Serialize};
+
+pub(crate) const MAX_JQ_JSON_NESTING: usize = 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct JqJsonDepthError {
+    pub max: usize,
+}
+
+impl fmt::Display for JqJsonDepthError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "JSON nesting exceeds maximum depth {}", self.max)
+    }
+}
+
+pub(crate) fn validate_jq_json_nesting(data: &[u8]) -> Result<(), JqJsonDepthError> {
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut in_comment = false;
+
+    for &byte in data {
+        if in_comment {
+            if byte == b'\n' {
+                in_comment = false;
+            }
+            continue;
+        }
+
+        if in_string {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            match byte {
+                b'\\' => escaped = true,
+                b'"' => in_string = false,
+                _ => {}
+            }
+            continue;
+        }
+
+        match byte {
+            b'"' => in_string = true,
+            b'#' => in_comment = true,
+            b'[' | b'{' => {
+                depth += 1;
+                if depth > MAX_JQ_JSON_NESTING {
+                    return Err(JqJsonDepthError {
+                        max: MAX_JQ_JSON_NESTING,
+                    });
+                }
+            }
+            b']' | b'}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+
+    Ok(())
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct JqOptions {
