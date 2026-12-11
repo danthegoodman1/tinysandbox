@@ -717,3 +717,44 @@ test("readFile/writeFile respect hex and base64 encodings, maxOpenFiles, and non
   assert.match(nonzero.stderr, /no space left on device/);
 });
 
+test("4 MiB UTF-8 round-trip fits inside 32 MiB wasm cap and codecs match Node on malformed UTF-8", async () => {
+  const vfs = new TestVfs({});
+  const roundtrip = await engine.runCode(`
+    const fs = require("fs");
+    const text = "abcdef01".repeat(512 * 1024);
+    fs.writeFileSync("/big.txt", text, "utf8");
+    const back = fs.readFileSync("/big.txt", "utf8");
+    console.log(back.length, back === text);
+  `, {
+    vfs,
+    wasmMemoryBytes: 32 * 1024 * 1024,
+    quickjsHeapBytes: 30 * 1024 * 1024,
+    hostInputBytes: 8 * 1024 * 1024,
+    hostResponseBytes: 8 * 1024 * 1024,
+  });
+  assert.equal(roundtrip.exitCode, 0, roundtrip.stderr);
+  assert.equal(roundtrip.stdout, "4194304 true\n");
+  assert.ok(roundtrip.peakWasmMemoryBytes <= 32 * 1024 * 1024, `peak=${roundtrip.peakWasmMemoryBytes}`);
+
+  const malformed = await engine.runCode(`
+    const cases = [
+      [0xe2, 0x82],
+      [0xe2, 0x28, 0xa1],
+      [0xed, 0xa0, 0x80],
+      [0xf0, 0x9f, 0x99, 0x82],
+    ];
+    console.log(JSON.stringify(cases.map(b => Buffer.from(b).toString("utf8"))));
+  `, { vfs });
+  assert.equal(malformed.exitCode, 0, malformed.stderr);
+  assert.deepEqual(
+    JSON.parse(malformed.stdout),
+    [
+      Buffer.from([0xe2, 0x82]).toString("utf8"),
+      Buffer.from([0xe2, 0x28, 0xa1]).toString("utf8"),
+      Buffer.from([0xed, 0xa0, 0x80]).toString("utf8"),
+      Buffer.from([0xf0, 0x9f, 0x99, 0x82]).toString("utf8"),
+    ],
+  );
+});
+
+

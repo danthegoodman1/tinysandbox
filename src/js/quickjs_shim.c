@@ -111,6 +111,12 @@ static const char TINYSANDBOX_GLUE[] =
 "  const exit = globalThis.__tinysandbox_exit\n"
 "  const evalModule = globalThis.__tinysandbox_eval_module\n"
 "  const registerTimers = globalThis.__tinysandbox_timers\n"
+"  const utf8Encode = globalThis.__tinysandbox_utf8_encode\n"
+"  const utf8Decode = globalThis.__tinysandbox_utf8_decode\n"
+"  const base64Encode = globalThis.__tinysandbox_base64_encode\n"
+"  const base64Decode = globalThis.__tinysandbox_base64_decode\n"
+"  const hexEncode = globalThis.__tinysandbox_hex_encode\n"
+"  const hexDecode = globalThis.__tinysandbox_hex_decode\n"
 "  const config = globalThis.__tinysandboxConfig\n"
 "  delete globalThis.__tinysandbox_host_call\n"
 "  delete globalThis.__tinysandbox_stdout\n"
@@ -118,6 +124,12 @@ static const char TINYSANDBOX_GLUE[] =
 "  delete globalThis.__tinysandbox_exit\n"
 "  delete globalThis.__tinysandbox_eval_module\n"
 "  delete globalThis.__tinysandbox_timers\n"
+"  delete globalThis.__tinysandbox_utf8_encode\n"
+"  delete globalThis.__tinysandbox_utf8_decode\n"
+"  delete globalThis.__tinysandbox_base64_encode\n"
+"  delete globalThis.__tinysandbox_base64_decode\n"
+"  delete globalThis.__tinysandbox_hex_encode\n"
+"  delete globalThis.__tinysandbox_hex_decode\n"
 "  delete globalThis.__tinysandboxConfig\n"
 "  function lower(code) { return String(code || '').toLowerCase().replace(/^e/, '') }\n"
 "  function normalizeEncoding(encoding) {\n"
@@ -139,7 +151,12 @@ static const char TINYSANDBOX_GLUE[] =
 "    if (response && response.error) throw fsError(response.error)\n"
 "    return response ? response.value : undefined\n"
 "  }\n"
-"  function call(op, args) { return unwrapFs(hostCall(op, JSON.stringify(args === undefined ? null : args))) }\n"
+"  function call(op, args, rawBytes, suffix) {\n"
+"    const response = rawBytes !== undefined\n"
+"      ? hostCall(op, args, false, rawBytes, suffix)\n"
+"      : hostCall(op, JSON.stringify(args === undefined ? null : args))\n"
+"    return unwrapFs(response)\n"
+"  }\n"
 "  // The shim holds at most 64 deferred host answers (TB_MAX_PENDING). Globals\n"
 "  // past that fail fast; fs.promises calls wait for a slot, as Node queues work\n"
 "  // for its thread pool.\n"
@@ -158,9 +175,11 @@ static const char TINYSANDBOX_GLUE[] =
 "  }\n"
 "  // Passing true lets the host defer its answer, as an asynchronous filesystem\n"
 "  // must. An answer given inline settles on the next microtask.\n"
-"  function callAsync(op, args) {\n"
-"    if (deferredCount >= MAX_DEFERRED) return new Promise(resolve => slotWaiters.push(resolve)).then(() => callAsync(op, args))\n"
-"    const response = hostCall(op, JSON.stringify(args === undefined ? null : args), true)\n"
+"  function callAsync(op, args, rawBytes, suffix) {\n"
+"    if (deferredCount >= MAX_DEFERRED) return new Promise(resolve => slotWaiters.push(resolve)).then(() => callAsync(op, args, rawBytes, suffix))\n"
+"    const response = rawBytes !== undefined\n"
+"      ? hostCall(op, args, true, rawBytes, suffix)\n"
+"      : hostCall(op, JSON.stringify(args === undefined ? null : args), true)\n"
 "    return response instanceof Promise ? holdSlot(response).then(unwrapFs) : unwrapFs(response)\n"
 "  }\n"
 "  function globalError(e) {\n"
@@ -205,111 +224,10 @@ static const char TINYSANDBOX_GLUE[] =
 "      node[leaf] = arg => callGlobal(path, arg)\n"
 "    }\n"
 "  }\n"
-"  function utf8Encode(value) {\n"
-"    const out = []\n"
-"    const input = String(value)\n"
-"    for (let i = 0; i < input.length; i++) {\n"
-"      let code = input.charCodeAt(i)\n"
-"      if (code >= 0xd800 && code <= 0xdbff && i + 1 < input.length) {\n"
-"        const next = input.charCodeAt(i + 1)\n"
-"        if (next >= 0xdc00 && next <= 0xdfff) {\n"
-"          code = 0x10000 + ((code - 0xd800) << 10) + (next - 0xdc00)\n"
-"          i++\n"
-"        }\n"
-"      }\n"
-"      if (code <= 0x7f) out.push(code)\n"
-"      else if (code <= 0x7ff) out.push(0xc0 | (code >> 6), 0x80 | (code & 0x3f))\n"
-"      else if (code <= 0xffff) out.push(0xe0 | (code >> 12), 0x80 | ((code >> 6) & 0x3f), 0x80 | (code & 0x3f))\n"
-"      else out.push(0xf0 | (code >> 18), 0x80 | ((code >> 12) & 0x3f), 0x80 | ((code >> 6) & 0x3f), 0x80 | (code & 0x3f))\n"
-"    }\n"
-"    return out\n"
-"  }\n"
-"  function utf8Decode(bytes) {\n"
-"    let out = ''\n"
-"    for (let i = 0; i < bytes.length;) {\n"
-"      const b0 = bytes[i++]\n"
-"      if (b0 === undefined) break\n"
-"      let code\n"
-"      if (b0 < 0x80) code = b0\n"
-"      else if ((b0 & 0xe0) === 0xc0) code = ((b0 & 0x1f) << 6) | (bytes[i++] & 0x3f)\n"
-"      else if ((b0 & 0xf0) === 0xe0) code = ((b0 & 0x0f) << 12) | ((bytes[i++] & 0x3f) << 6) | (bytes[i++] & 0x3f)\n"
-"      else code = ((b0 & 0x07) << 18) | ((bytes[i++] & 0x3f) << 12) | ((bytes[i++] & 0x3f) << 6) | (bytes[i++] & 0x3f)\n"
-"      if (code <= 0xffff) out += String.fromCharCode(code)\n"
-"      else {\n"
-"        code -= 0x10000\n"
-"        out += String.fromCharCode(0xd800 + (code >> 10), 0xdc00 + (code & 0x3ff))\n"
-"      }\n"
-"    }\n"
-"    return out\n"
-"  }\n"
-"  const base64Chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'\n"
-"  const base64Codes = (() => {\n"
-"    const out = {}\n"
-"    for (let i = 0; i < base64Chars.length; i++) out[base64Chars[i]] = i\n"
-"    return out\n"
-"  })()\n"
-"  function base64Encode(bytes) {\n"
-"    const chunks = []\n"
-"    let chunk = ''\n"
-"    let i = 0\n"
-"    function emit(value) {\n"
-"      chunk += value\n"
-"      if (chunk.length >= 16384) { chunks.push(chunk); chunk = '' }\n"
-"    }\n"
-"    for (; i + 2 < bytes.length; i += 3) {\n"
-"      const n = (bytes[i] << 16) | (bytes[i + 1] << 8) | bytes[i + 2]\n"
-"      emit(base64Chars[(n >> 18) & 63] + base64Chars[(n >> 12) & 63] + base64Chars[(n >> 6) & 63] + base64Chars[n & 63])\n"
-"    }\n"
-"    if (i < bytes.length) {\n"
-"      const b0 = bytes[i]\n"
-"      const b1 = i + 1 < bytes.length ? bytes[i + 1] : 0\n"
-"      const n = (b0 << 16) | (b1 << 8)\n"
-"      emit(base64Chars[(n >> 18) & 63] + base64Chars[(n >> 12) & 63] + (i + 1 < bytes.length ? base64Chars[(n >> 6) & 63] : '=') + '=')\n"
-"    }\n"
-"    return chunks.length === 0 ? chunk : chunks.join('') + chunk\n"
-"  }\n"
-"  function base64Decode(value) {\n"
-"    const input = String(value)\n"
-"    if (input.length === 0) return new Uint8Array()\n"
-"    if (input.length % 4 !== 0) throw new TypeError('Invalid base64 string')\n"
-"    let padding = 0\n"
-"    if (input[input.length - 1] === '=') padding++\n"
-"    if (input[input.length - 2] === '=') padding++\n"
-"    const out = new Uint8Array(input.length / 4 * 3 - padding)\n"
-"    let outIndex = 0\n"
-"    for (let i = 0; i < input.length; i += 4) {\n"
-"      const c0 = base64Codes[input[i]]\n"
-"      const c1 = base64Codes[input[i + 1]]\n"
-"      const c2 = input[i + 2] === '=' ? 64 : base64Codes[input[i + 2]]\n"
-"      const c3 = input[i + 3] === '=' ? 64 : base64Codes[input[i + 3]]\n"
-"      if (c0 === undefined || c1 === undefined || c2 === undefined || c3 === undefined) throw new TypeError('Invalid base64 string')\n"
-"      const n = (c0 << 18) | (c1 << 12) | ((c2 & 63) << 6) | (c3 & 63)\n"
-"      out[outIndex++] = (n >> 16) & 255\n"
-"      if (c2 !== 64) out[outIndex++] = (n >> 8) & 255\n"
-"      if (c3 !== 64) out[outIndex++] = n & 255\n"
-"    }\n"
-"    return out\n"
-"  }\n"
-"  function hexEncode(bytes) {\n"
-"    let out = ''\n"
-"    for (const byte of bytes) out += (byte >>> 4).toString(16) + (byte & 15).toString(16)\n"
-"    return out\n"
-"  }\n"
-"  function hexDecode(value) {\n"
-"    const input = String(value)\n"
-"    if (input.length % 2 !== 0) throw new TypeError('Invalid hex string')\n"
-"    const out = []\n"
-"    for (let i = 0; i < input.length; i += 2) {\n"
-"      const byte = Number.parseInt(input.slice(i, i + 2), 16)\n"
-"      if (!Number.isFinite(byte)) throw new TypeError('Invalid hex string')\n"
-"      out.push(byte)\n"
-"    }\n"
-"    return out\n"
-"  }\n"
 "  function bytesFrom(value, encoding) {\n"
 "    if (value instanceof Uint8Array) return value\n"
 "    if (value instanceof ArrayBuffer) return new Uint8Array(value)\n"
-"    if (Array.isArray(value)) return value.map(v => v & 255)\n"
+"    if (Array.isArray(value)) return new Uint8Array(value)\n"
 "    const enc = normalizeEncoding(encoding)\n"
 "    if (enc === 'base64') return base64Decode(value)\n"
 "    if (enc === 'hex') return hexDecode(value)\n"
@@ -370,7 +288,7 @@ static const char TINYSANDBOX_GLUE[] =
 "    const method = init.method === undefined ? 'GET' : String(init.method).toUpperCase()\n"
 "    const body = normalizeFetchBody(init.body)\n"
 "    if ((method === 'GET' || method === 'HEAD') && body !== null) throw new TypeError('Request with GET/HEAD method cannot have body.')\n"
-"    return { url: String(input), method, headers: headersToPairs(new Headers(init.headers)), body: body === null ? null : base64Encode(body) }\n"
+"    return { url: String(input), method, headers: headersToPairs(new Headers(init.headers)), body }\n"
 "  }\n"
 "  function fetchFailed(error) {\n"
 "    const err = new TypeError('fetch failed')\n"
@@ -379,10 +297,16 @@ static const char TINYSANDBOX_GLUE[] =
 "    err.cause = cause\n"
 "    return err\n"
 "  }\n"
-"  function callFetch(request) {\n"
-"    const response = hostCall('fetch', JSON.stringify(request))\n"
+"  function unwrapFetch(response) {\n"
 "    if (response && response.error) throw fetchFailed(response.error)\n"
 "    return response ? response.value : undefined\n"
+"  }\n"
+"  function callFetch(request) {\n"
+"    const response = request.body !== null\n"
+"      ? hostCall('fetch', `{\"url\":${JSON.stringify(request.url)},\"method\":${JSON.stringify(request.method)},\"headers\":${JSON.stringify(request.headers)},\"body\":\"`, true, request.body, '\"}')\n"
+"      : hostCall('fetch', JSON.stringify({ url: request.url, method: request.method, headers: request.headers, body: null }), true)\n"
+"    if (response instanceof Promise) return holdSlot(response).then(unwrapFetch)\n"
+"    try { return Promise.resolve(unwrapFetch(response)) } catch (error) { return Promise.reject(error) }\n"
 "  }\n"
 "  function reasonPhrase(status) {\n"
 "    switch (Number(status)) {\n"
@@ -460,13 +384,15 @@ static const char TINYSANDBOX_GLUE[] =
 "    }\n"
 "  }\n"
 "  function fetch(input, init) {\n"
+"    let request\n"
 "    try {\n"
-"      const request = normalizeFetchRequest(input, init)\n"
-"      const value = callFetch(request)\n"
-"      return Promise.resolve(new Response(base64Decode(value.body || ''), { status: value.status, headers: value.headers, url: request.url }))\n"
+"      request = normalizeFetchRequest(input, init)\n"
 "    } catch (err) {\n"
 "      return Promise.reject(err)\n"
 "    }\n"
+"    return callFetch(request).then(value =>\n"
+"      new Response(base64Decode(value.body || ''), { status: value.status, headers: value.headers, url: request.url })\n"
+"    )\n"
 "  }\n"
 "  function encodingFrom(options) {\n"
 "    if (typeof options === 'string') return normalizeEncoding(options)\n"
@@ -506,20 +432,24 @@ static const char TINYSANDBOX_GLUE[] =
 "  }\n"
 "  function fileContents(data, options) {\n"
 "    const enc = encodingFrom(options)\n"
-"    const buffer = Buffer.from(base64Decode(data))\n"
-"    return enc !== null ? buffer.toString(enc) : buffer\n"
+"    if (enc === null) return bufferFromBytes(base64Decode(data))\n"
+"    if (enc === 'base64') return String(data)\n"
+"    const bytes = base64Decode(data)\n"
+"    if (enc === 'utf8') return utf8Decode(bytes)\n"
+"    if (enc === 'hex') return hexEncode(bytes)\n"
+"    throw new TypeError(`Unsupported encoding: ${options && typeof options === 'object' ? options.encoding : options}`)\n"
 "  }\n"
-"  function fileData(data, options) {\n"
+"  function fileBytes(data, options) {\n"
 "    const enc = encodingFrom(options)\n"
-"    return base64Encode(bytesFrom(data, enc === null ? undefined : enc))\n"
+"    return bytesFrom(data, enc === null ? undefined : enc)\n"
 "  }\n"
 "  // Each operation is written once as a generator that yields its host request.\n"
 "  // The sync API answers it inline; fs.promises awaits an answer the host may\n"
 "  // defer to an asynchronous filesystem.\n"
 "  const operations = {\n"
 "    readFile: function* (path, options) { return fileContents(yield ['readFile', { path: pathValue(path) }], options) },\n"
-"    writeFile: function* (path, data, options) { yield ['writeFile', { path: pathValue(path), data: fileData(data, options) }] },\n"
-"    appendFile: function* (path, data, options) { yield ['appendFile', { path: pathValue(path), data: fileData(data, options) }] },\n"
+"    writeFile: function* (path, data, options) { yield ['writeFile', `{\"path\":${JSON.stringify(pathValue(path))},\"data\":\"`, fileBytes(data, options), '\"}'] },\n"
+"    appendFile: function* (path, data, options) { yield ['appendFile', `{\"path\":${JSON.stringify(pathValue(path))},\"data\":\"`, fileBytes(data, options), '\"}'] },\n"
 "    mkdir: function* (path, options) { return yield ['mkdir', { path: pathValue(path), recursive: recursive(options) }] },\n"
 "    readdir: function* (path, options) {\n"
 "      const entries = yield ['readdir', { path: pathValue(path), withFileTypes: withFileTypes(options) }]\n"
@@ -537,7 +467,11 @@ static const char TINYSANDBOX_GLUE[] =
 "      length = length === undefined ? buffer.length - offset : Number(length)\n"
 "      const result = yield ['read', { fd, offset, length, position: position === null || position === undefined ? null : position }]\n"
 "      const data = base64Decode(result.data)\n"
-"      for (let i = 0; i < data.length; i++) buffer[offset + i] = data[i]\n"
+"      const copyLen = Math.min(data.length, Math.max(0, buffer.length - offset))\n"
+"      if (copyLen > 0) {\n"
+"        if (typeof buffer.set === 'function') buffer.set(copyLen === data.length ? data : data.subarray(0, copyLen), offset)\n"
+"        else for (let i = 0; i < copyLen; i++) buffer[offset + i] = data[i]\n"
+"      }\n"
 "      return result.bytesRead\n"
 "    },\n"
 "    write: function* (fd, buffer, offset, length, position) {\n"
@@ -552,7 +486,7 @@ static const char TINYSANDBOX_GLUE[] =
 "        data = typeof buffer.subarray === 'function' ? buffer.subarray(offset, offset + length) : Array.from(buffer).slice(offset, offset + length)\n"
 "        writePosition = position === null || position === undefined ? null : position\n"
 "      }\n"
-"      return yield ['write', { fd, data: base64Encode(data), position: writePosition }]\n"
+"      return yield ['write', `{\"fd\":${JSON.stringify(fd === undefined ? null : fd)},\"position\":${JSON.stringify(writePosition === undefined ? null : writePosition)},\"data\":\"`, data, '\"}']\n"
 "    },\n"
 "    ftruncate: function* (fd, len) { yield ['ftruncate', { fd, len: len === undefined ? 0 : len }] },\n"
 "    close: function* (fd) { yield ['close', { fd }] },\n"
@@ -562,7 +496,7 @@ static const char TINYSANDBOX_GLUE[] =
 "    return function (...args) {\n"
 "      const steps = operation(...args)\n"
 "      let step = steps.next()\n"
-"      while (!step.done) step = steps.next(call(step.value[0], step.value[1]))\n"
+"      while (!step.done) step = steps.next(call(...step.value))\n"
 "      return step.value\n"
 "    }\n"
 "  }\n"
@@ -570,7 +504,7 @@ static const char TINYSANDBOX_GLUE[] =
 "    return async function (...args) {\n"
 "      const steps = operation(...args)\n"
 "      let step = steps.next()\n"
-"      while (!step.done) step = steps.next(await callAsync(step.value[0], step.value[1]))\n"
+"      while (!step.done) step = steps.next(await callAsync(...step.value))\n"
 "      return step.value\n"
 "    }\n"
 "  }\n"
@@ -582,23 +516,40 @@ static const char TINYSANDBOX_GLUE[] =
 "    if (enc !== 'utf8') throw new TypeError(`Unsupported encoding: ${enc}`)\n"
 "    const fd = openSync(path, 'r')\n"
 "    const chunk = Buffer.alloc(64 * 1024)\n"
-"    const line = []\n"
+"    let carry = null\n"
 "    try {\n"
 "      for (;;) {\n"
 "        const n = readSync(fd, chunk, 0, chunk.length, null)\n"
 "        if (n === 0) break\n"
-"        for (let i = 0; i < n; i++) {\n"
-"          const byte = chunk[i]\n"
-"          if (byte === 10) {\n"
-"            const end = line.length > 0 && line[line.length - 1] === 13 ? line.length - 1 : line.length\n"
-"            yield utf8Decode(line.slice(0, end))\n"
-"            line.length = 0\n"
+"        let start = 0\n"
+"        for (;;) {\n"
+"          const nl = chunk.indexOf(10, start)\n"
+"          if (nl === -1 || nl >= n) break\n"
+"          let slice = chunk.subarray(start, nl)\n"
+"          if (carry !== null) {\n"
+"            const merged = new Uint8Array(carry.length + slice.length)\n"
+"            merged.set(carry, 0)\n"
+"            merged.set(slice, carry.length)\n"
+"            carry = null\n"
+"            slice = merged\n"
+"          }\n"
+"          const end = slice.length > 0 && slice[slice.length - 1] === 13 ? slice.length - 1 : slice.length\n"
+"          yield utf8Decode(end === slice.length ? slice : slice.subarray(0, end))\n"
+"          start = nl + 1\n"
+"        }\n"
+"        if (start < n) {\n"
+"          const rem = chunk.subarray(start, n)\n"
+"          if (carry === null) {\n"
+"            carry = rem.slice()\n"
 "          } else {\n"
-"            line.push(byte)\n"
+"            const merged = new Uint8Array(carry.length + rem.length)\n"
+"            merged.set(carry, 0)\n"
+"            merged.set(rem, carry.length)\n"
+"            carry = merged\n"
 "          }\n"
 "        }\n"
 "      }\n"
-"      if (line.length > 0) yield utf8Decode(line)\n"
+"      if (carry !== null && carry.length > 0) yield utf8Decode(carry)\n"
 "    } finally {\n"
 "      closeSync(fd)\n"
 "    }\n"
@@ -1071,6 +1022,10 @@ int32_t tinysandbox_abi_version(void)
     return TINYSANDBOX_ABI_VERSION;
 }
 
+static int tb_extract_bytes(JSContext *ctx, JSValueConst val, const uint8_t **out_ptr,
+                            size_t *out_len, uint8_t **owned_buf);
+static void tb_base64_encode_into(char *out, const uint8_t *data, size_t len);
+
 static JSValue js_host_call(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
 {
     (void)this_val;
@@ -1079,16 +1034,8 @@ static JSValue js_host_call(JSContext *ctx, JSValueConst this_val, int argc, JSV
     }
 
     size_t op_len = 0;
-    size_t json_len = 0;
     const char *op = JS_ToCStringLen(ctx, &op_len, argv[0]);
-    const char *json = JS_ToCStringLen(ctx, &json_len, argv[1]);
-    if (!op || !json) {
-        if (op) {
-            JS_FreeCString(ctx, op);
-        }
-        if (json) {
-            JS_FreeCString(ctx, json);
-        }
+    if (!op) {
         return JS_EXCEPTION;
     }
 
@@ -1096,10 +1043,92 @@ static JSValue js_host_call(JSContext *ctx, JSValueConst this_val, int argc, JSV
      * the synchronous fs API must be answered before this call returns. */
     int deferrable = argc > 2 && JS_ToBool(ctx, argv[2]);
     int32_t call_id = deferrable ? session_reserve_slot() : TB_CALL_INLINE;
-    int32_t answer = tb_host_call((const uint8_t *)op, (int32_t)op_len, (const uint8_t *)json,
-                                  (int32_t)json_len, call_id);
-    JS_FreeCString(ctx, op);
-    JS_FreeCString(ctx, json);
+    int32_t answer = TB_HOST_INLINE;
+
+    if (argc >= 5) {
+        /* Binary-embedded JSON form: (op, prefix, deferrable, raw_bytes, suffix).
+         * Encodes raw_bytes as base64 directly into one C buffer so large
+         * payloads never materialize both a JS base64 string and a JSON.stringify copy. */
+        size_t prefix_len = 0;
+        size_t suffix_len = 0;
+        const char *prefix = JS_ToCStringLen(ctx, &prefix_len, argv[1]);
+        const char *suffix = JS_ToCStringLen(ctx, &suffix_len, argv[4]);
+        if (!prefix || !suffix) {
+            JS_FreeCString(ctx, op);
+            if (prefix) {
+                JS_FreeCString(ctx, prefix);
+            }
+            if (suffix) {
+                JS_FreeCString(ctx, suffix);
+            }
+            return JS_EXCEPTION;
+        }
+        const uint8_t *raw = NULL;
+        size_t raw_len = 0;
+        uint8_t *owned = NULL;
+        if (tb_extract_bytes(ctx, argv[3], &raw, &raw_len, &owned) < 0) {
+            JS_FreeCString(ctx, op);
+            JS_FreeCString(ctx, prefix);
+            JS_FreeCString(ctx, suffix);
+            return JS_EXCEPTION;
+        }
+        if (raw_len > (SIZE_MAX / 4) * 3 - 3) {
+            if (owned) {
+                js_free(ctx, owned);
+            }
+            JS_FreeCString(ctx, op);
+            JS_FreeCString(ctx, prefix);
+            JS_FreeCString(ctx, suffix);
+            return JS_ThrowRangeError(ctx, "host call payload too large");
+        }
+        size_t b64_len = ((raw_len + 2) / 3) * 4;
+        if (prefix_len > (size_t)INT32_MAX || suffix_len > (size_t)INT32_MAX - prefix_len ||
+            b64_len > (size_t)INT32_MAX - prefix_len - suffix_len) {
+            if (owned) {
+                js_free(ctx, owned);
+            }
+            JS_FreeCString(ctx, op);
+            JS_FreeCString(ctx, prefix);
+            JS_FreeCString(ctx, suffix);
+            return JS_ThrowRangeError(ctx, "host call payload too large");
+        }
+        size_t total_len = prefix_len + b64_len + suffix_len;
+        char *buf = js_malloc(ctx, total_len > 0 ? total_len : 1);
+        if (!buf) {
+            if (owned) {
+                js_free(ctx, owned);
+            }
+            JS_FreeCString(ctx, op);
+            JS_FreeCString(ctx, prefix);
+            JS_FreeCString(ctx, suffix);
+            return JS_EXCEPTION;
+        }
+        memcpy(buf, prefix, prefix_len);
+        if (raw_len > 0) {
+            tb_base64_encode_into(buf + prefix_len, raw, raw_len);
+        }
+        memcpy(buf + prefix_len + b64_len, suffix, suffix_len);
+        if (owned) {
+            js_free(ctx, owned);
+        }
+        JS_FreeCString(ctx, prefix);
+        JS_FreeCString(ctx, suffix);
+        answer = tb_host_call((const uint8_t *)op, (int32_t)op_len, (const uint8_t *)buf,
+                              (int32_t)total_len, call_id);
+        js_free(ctx, buf);
+        JS_FreeCString(ctx, op);
+    } else {
+        size_t json_len = 0;
+        const char *json = JS_ToCStringLen(ctx, &json_len, argv[1]);
+        if (!json) {
+            JS_FreeCString(ctx, op);
+            return JS_EXCEPTION;
+        }
+        answer = tb_host_call((const uint8_t *)op, (int32_t)op_len, (const uint8_t *)json,
+                              (int32_t)json_len, call_id);
+        JS_FreeCString(ctx, op);
+        JS_FreeCString(ctx, json);
+    }
 
     if (answer == TB_HOST_DEFERRED) {
         if (call_id < 0) {
@@ -1213,6 +1242,564 @@ static JSValue js_eval_module(JSContext *ctx, JSValueConst this_val, int argc, J
     return result;
 }
 
+static void tb_free_js_buf(JSRuntime *rt, void *opaque, void *ptr)
+{
+    (void)opaque;
+    js_free_rt(rt, ptr);
+}
+
+static JSValue tb_new_uint8array_owned(JSContext *ctx, uint8_t *buf, size_t len)
+{
+    if (len == 0) {
+        if (buf) {
+            js_free(ctx, buf);
+        }
+        return JS_NewUint8ArrayCopy(ctx, NULL, 0);
+    }
+    JSValue arr = JS_NewUint8Array(ctx, buf, len, tb_free_js_buf, NULL, false);
+    if (JS_IsException(arr)) {
+        js_free(ctx, buf);
+    }
+    return arr;
+}
+
+static int tb_extract_bytes(JSContext *ctx, JSValueConst val, const uint8_t **out_ptr,
+                            size_t *out_len, uint8_t **owned_buf)
+{
+    *out_ptr = NULL;
+    *out_len = 0;
+    *owned_buf = NULL;
+
+    int ta_type = JS_GetTypedArrayType(val);
+    if (ta_type == JS_TYPED_ARRAY_UINT8 || ta_type == JS_TYPED_ARRAY_UINT8C) {
+        size_t len = 0;
+        uint8_t *ptr = JS_GetUint8Array(ctx, &len, val);
+        if (!ptr) {
+            return -1;
+        }
+        *out_ptr = ptr;
+        *out_len = len;
+        return 0;
+    }
+
+    if (JS_IsArrayBuffer(val)) {
+        size_t len = 0;
+        uint8_t *ptr = JS_GetArrayBuffer(ctx, &len, val);
+        if (!ptr) {
+            return -1;
+        }
+        *out_ptr = ptr;
+        *out_len = len;
+        return 0;
+    }
+
+    int64_t array_len = 0;
+    if (JS_GetLength(ctx, val, &array_len) < 0) {
+        return -1;
+    }
+    if (array_len <= 0) {
+        *out_ptr = (const uint8_t *)"";
+        *out_len = 0;
+        return 0;
+    }
+    if ((uint64_t)array_len > (uint64_t)INT32_MAX) {
+        JS_ThrowRangeError(ctx, "byte sequence too large");
+        return -1;
+    }
+    size_t n = (size_t)array_len;
+    uint8_t *buf = js_malloc(ctx, n);
+    if (!buf) {
+        return -1;
+    }
+    for (size_t i = 0; i < n; i++) {
+        JSValue item = JS_GetPropertyUint32(ctx, val, (uint32_t)i);
+        if (JS_IsException(item)) {
+            js_free(ctx, buf);
+            return -1;
+        }
+        uint32_t v = 0;
+        if (JS_ToUint32(ctx, &v, item) < 0) {
+            JS_FreeValue(ctx, item);
+            js_free(ctx, buf);
+            return -1;
+        }
+        JS_FreeValue(ctx, item);
+        buf[i] = (uint8_t)(v & 0xFF);
+    }
+    *out_ptr = buf;
+    *out_len = n;
+    *owned_buf = buf;
+    return 0;
+}
+
+static JSValue js_utf8_encode(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+    (void)this_val;
+    JSValueConst input = argc > 0 ? argv[0] : JS_UNDEFINED;
+    size_t len = 0;
+    const char *str = JS_ToCStringLen(ctx, &len, input);
+    if (!str) {
+        return JS_EXCEPTION;
+    }
+    if (len == 0) {
+        JS_FreeCString(ctx, str);
+        return JS_NewUint8ArrayCopy(ctx, NULL, 0);
+    }
+    uint8_t *buf = js_malloc(ctx, len);
+    if (!buf) {
+        JS_FreeCString(ctx, str);
+        return JS_EXCEPTION;
+    }
+    memcpy(buf, str, len);
+    JS_FreeCString(ctx, str);
+    /* QuickJS emits WTF-8 for unpaired UTF-16 surrogates (0xED 0xA0..0xBF 0x80..0xBF).
+     * Replace them in-place with UTF-8 U+FFFD (0xEF 0xBF 0xBD, same 3-byte width)
+     * to match Node Buffer.from(str, 'utf8') and WHATWG TextEncoder. */
+    for (size_t i = 0; i + 2 < len;) {
+        const uint8_t *hit = memchr(buf + i, 0xED, len - 2 - i);
+        if (!hit) {
+            break;
+        }
+        i = (size_t)(hit - buf);
+        if ((buf[i + 1] & 0xE0) == 0xA0 && (buf[i + 2] & 0xC0) == 0x80) {
+            buf[i] = 0xEF;
+            buf[i + 1] = 0xBF;
+            buf[i + 2] = 0xBD;
+            i += 3;
+        } else {
+            i += 1;
+        }
+    }
+    return tb_new_uint8array_owned(ctx, buf, len);
+}
+
+static int tb_is_valid_utf8(const uint8_t *p, size_t len)
+{
+    size_t i = 0;
+    while (i < len) {
+        uint8_t b0 = p[i];
+        if (b0 < 0x80) {
+            i++;
+            continue;
+        }
+        if (b0 >= 0xC2 && b0 <= 0xDF) {
+            if (i + 1 >= len || (p[i + 1] & 0xC0) != 0x80) {
+                return 0;
+            }
+            i += 2;
+        } else if (b0 >= 0xE0 && b0 <= 0xEF) {
+            uint8_t lo = (b0 == 0xE0) ? 0xA0 : 0x80;
+            uint8_t hi = (b0 == 0xED) ? 0x9F : 0xBF;
+            if (i + 2 >= len || p[i + 1] < lo || p[i + 1] > hi || (p[i + 2] & 0xC0) != 0x80) {
+                return 0;
+            }
+            i += 3;
+        } else if (b0 >= 0xF0 && b0 <= 0xF4) {
+            uint8_t lo = (b0 == 0xF0) ? 0x90 : 0x80;
+            uint8_t hi = (b0 == 0xF4) ? 0x8F : 0xBF;
+            if (i + 3 >= len || p[i + 1] < lo || p[i + 1] > hi ||
+                (p[i + 2] & 0xC0) != 0x80 || (p[i + 3] & 0xC0) != 0x80) {
+                return 0;
+            }
+            i += 4;
+        } else {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static JSValue js_utf8_decode(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+    (void)this_val;
+    if (argc == 0) {
+        return JS_NewStringLen(ctx, "", 0);
+    }
+    const uint8_t *data = NULL;
+    size_t len = 0;
+    uint8_t *owned = NULL;
+    if (tb_extract_bytes(ctx, argv[0], &data, &len, &owned) < 0) {
+        return JS_EXCEPTION;
+    }
+    if (len == 0) {
+        if (owned) {
+            js_free(ctx, owned);
+        }
+        return JS_NewStringLen(ctx, "", 0);
+    }
+    if (tb_is_valid_utf8(data, len)) {
+        JSValue str = JS_NewStringLen(ctx, (const char *)data, len);
+        if (owned) {
+            js_free(ctx, owned);
+        }
+        return str;
+    }
+    if (len > SIZE_MAX / sizeof(uint16_t)) {
+        if (owned) {
+            js_free(ctx, owned);
+        }
+        return JS_ThrowRangeError(ctx, "invalid string length");
+    }
+    /* WHATWG / Unicode maximal-subpart UTF-8 decoder with U+FFFD replacement. */
+    uint16_t *out = js_malloc(ctx, len * sizeof(uint16_t));
+    if (!out) {
+        if (owned) {
+            js_free(ctx, owned);
+        }
+        return JS_EXCEPTION;
+    }
+    size_t out_len = 0;
+    size_t i = 0;
+    while (i < len) {
+        uint8_t b0 = data[i];
+        if (b0 < 0x80) {
+            out[out_len++] = b0;
+            i += 1;
+        } else if (b0 >= 0xC2 && b0 <= 0xDF) {
+            if (i + 1 < len && (data[i + 1] & 0xC0) == 0x80) {
+                uint32_t cp = ((uint32_t)(b0 & 0x1F) << 6) | (uint32_t)(data[i + 1] & 0x3F);
+                out[out_len++] = (uint16_t)cp;
+                i += 2;
+            } else {
+                out[out_len++] = 0xFFFD;
+                i += 1;
+            }
+        } else if (b0 >= 0xE0 && b0 <= 0xEF) {
+            uint8_t lo = (b0 == 0xE0) ? 0xA0 : 0x80;
+            uint8_t hi = (b0 == 0xED) ? 0x9F : 0xBF;
+            if (i + 1 < len && data[i + 1] >= lo && data[i + 1] <= hi) {
+                if (i + 2 < len && (data[i + 2] & 0xC0) == 0x80) {
+                    uint32_t cp = ((uint32_t)(b0 & 0x0F) << 12) |
+                                  ((uint32_t)(data[i + 1] & 0x3F) << 6) |
+                                  (uint32_t)(data[i + 2] & 0x3F);
+                    out[out_len++] = (uint16_t)cp;
+                    i += 3;
+                } else {
+                    out[out_len++] = 0xFFFD;
+                    i += 2;
+                }
+            } else {
+                out[out_len++] = 0xFFFD;
+                i += 1;
+            }
+        } else if (b0 >= 0xF0 && b0 <= 0xF4) {
+            uint8_t lo = (b0 == 0xF0) ? 0x90 : 0x80;
+            uint8_t hi = (b0 == 0xF4) ? 0x8F : 0xBF;
+            if (i + 1 < len && data[i + 1] >= lo && data[i + 1] <= hi) {
+                if (i + 2 < len && (data[i + 2] & 0xC0) == 0x80) {
+                    if (i + 3 < len && (data[i + 3] & 0xC0) == 0x80) {
+                        uint32_t cp = ((uint32_t)(b0 & 0x07) << 18) |
+                                      ((uint32_t)(data[i + 1] & 0x3F) << 12) |
+                                      ((uint32_t)(data[i + 2] & 0x3F) << 6) |
+                                      (uint32_t)(data[i + 3] & 0x3F);
+                        cp -= 0x10000;
+                        out[out_len++] = (uint16_t)(0xD800 + (cp >> 10));
+                        out[out_len++] = (uint16_t)(0xDC00 + (cp & 0x3FF));
+                        i += 4;
+                    } else {
+                        out[out_len++] = 0xFFFD;
+                        i += 3;
+                    }
+                } else {
+                    out[out_len++] = 0xFFFD;
+                    i += 2;
+                }
+            } else {
+                out[out_len++] = 0xFFFD;
+                i += 1;
+            }
+        } else {
+            out[out_len++] = 0xFFFD;
+            i += 1;
+        }
+    }
+    JSValue str = JS_NewStringUTF16(ctx, out, out_len);
+    js_free(ctx, out);
+    if (owned) {
+        js_free(ctx, owned);
+    }
+    return str;
+}
+
+static const char TB_B64_ENC[64] =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+static const int8_t TB_B64_DEC[256] = {
+    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,62,-1,-1,-1,63,
+    52,53,54,55,56,57,58,59,60,61,-1,-1,-1,-1,-1,-1,
+    -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,10,11,12,13,14,
+    15,16,17,18,19,20,21,22,23,24,25,-1,-1,-1,-1,-1,
+    -1,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,
+    41,42,43,44,45,46,47,48,49,50,51,-1,-1,-1,-1,-1,
+    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+};
+
+static void tb_base64_encode_into(char *out, const uint8_t *data, size_t len)
+{
+    size_t i = 0;
+    size_t o = 0;
+    for (; i + 2 < len; i += 3) {
+        uint32_t n = ((uint32_t)data[i] << 16) | ((uint32_t)data[i + 1] << 8) | (uint32_t)data[i + 2];
+        out[o++] = TB_B64_ENC[(n >> 18) & 63];
+        out[o++] = TB_B64_ENC[(n >> 12) & 63];
+        out[o++] = TB_B64_ENC[(n >> 6) & 63];
+        out[o++] = TB_B64_ENC[n & 63];
+    }
+    if (i < len) {
+        uint32_t b0 = data[i];
+        uint32_t b1 = (i + 1 < len) ? data[i + 1] : 0;
+        uint32_t n = (b0 << 16) | (b1 << 8);
+        out[o++] = TB_B64_ENC[(n >> 18) & 63];
+        out[o++] = TB_B64_ENC[(n >> 12) & 63];
+        out[o++] = (i + 1 < len) ? TB_B64_ENC[(n >> 6) & 63] : '=';
+        out[o++] = '=';
+    }
+}
+
+static JSValue js_base64_encode(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+    (void)this_val;
+    if (argc == 0) {
+        return JS_NewStringLen(ctx, "", 0);
+    }
+    const uint8_t *data = NULL;
+    size_t len = 0;
+    uint8_t *owned = NULL;
+    if (tb_extract_bytes(ctx, argv[0], &data, &len, &owned) < 0) {
+        return JS_EXCEPTION;
+    }
+    if (len == 0) {
+        if (owned) {
+            js_free(ctx, owned);
+        }
+        return JS_NewStringLen(ctx, "", 0);
+    }
+    if (len > (SIZE_MAX / 4) * 3 - 3) {
+        if (owned) {
+            js_free(ctx, owned);
+        }
+        return JS_ThrowRangeError(ctx, "base64 input too large");
+    }
+    size_t out_len = ((len + 2) / 3) * 4;
+    char *out = js_malloc(ctx, out_len);
+    if (!out) {
+        if (owned) {
+            js_free(ctx, owned);
+        }
+        return JS_EXCEPTION;
+    }
+    tb_base64_encode_into(out, data, len);
+    JSValue res = JS_NewStringLen(ctx, out, out_len);
+    js_free(ctx, out);
+    if (owned) {
+        js_free(ctx, owned);
+    }
+    return res;
+}
+
+static JSValue js_base64_decode(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+    (void)this_val;
+    JSValueConst input = argc > 0 ? argv[0] : JS_UNDEFINED;
+    size_t len = 0;
+    const char *s = JS_ToCStringLen(ctx, &len, input);
+    if (!s) {
+        return JS_EXCEPTION;
+    }
+    if (len == 0) {
+        JS_FreeCString(ctx, s);
+        return JS_NewUint8ArrayCopy(ctx, NULL, 0);
+    }
+    if ((len & 3) != 0) {
+        JS_FreeCString(ctx, s);
+        return JS_ThrowTypeError(ctx, "Invalid base64 string");
+    }
+    size_t pad = 0;
+    if (s[len - 1] == '=') {
+        pad = 1;
+        if (s[len - 2] == '=') {
+            pad = 2;
+        }
+    }
+    size_t out_len = (len / 4) * 3 - pad;
+    uint8_t *out = out_len > 0 ? js_malloc(ctx, out_len) : NULL;
+    if (out_len > 0 && !out) {
+        JS_FreeCString(ctx, s);
+        return JS_EXCEPTION;
+    }
+    size_t o = 0;
+    size_t full_end = len - 4;
+    for (size_t i = 0; i < full_end; i += 4) {
+        int8_t c0 = TB_B64_DEC[(uint8_t)s[i]];
+        int8_t c1 = TB_B64_DEC[(uint8_t)s[i + 1]];
+        int8_t c2 = TB_B64_DEC[(uint8_t)s[i + 2]];
+        int8_t c3 = TB_B64_DEC[(uint8_t)s[i + 3]];
+        if ((c0 | c1 | c2 | c3) < 0) {
+            if (out) {
+                js_free(ctx, out);
+            }
+            JS_FreeCString(ctx, s);
+            return JS_ThrowTypeError(ctx, "Invalid base64 string");
+        }
+        uint32_t n = ((uint32_t)c0 << 18) | ((uint32_t)c1 << 12) | ((uint32_t)c2 << 6) | (uint32_t)c3;
+        out[o++] = (uint8_t)((n >> 16) & 0xFF);
+        out[o++] = (uint8_t)((n >> 8) & 0xFF);
+        out[o++] = (uint8_t)(n & 0xFF);
+    }
+    int8_t c0 = TB_B64_DEC[(uint8_t)s[full_end]];
+    int8_t c1 = TB_B64_DEC[(uint8_t)s[full_end + 1]];
+    if ((c0 | c1) < 0) {
+        if (out) {
+            js_free(ctx, out);
+        }
+        JS_FreeCString(ctx, s);
+        return JS_ThrowTypeError(ctx, "Invalid base64 string");
+    }
+    if (pad == 2) {
+        out[o++] = (uint8_t)(((uint32_t)c0 << 2) | ((uint32_t)c1 >> 4));
+    } else if (pad == 1) {
+        int8_t c2 = TB_B64_DEC[(uint8_t)s[full_end + 2]];
+        if (c2 < 0) {
+            if (out) {
+                js_free(ctx, out);
+            }
+            JS_FreeCString(ctx, s);
+            return JS_ThrowTypeError(ctx, "Invalid base64 string");
+        }
+        uint32_t n = ((uint32_t)c0 << 18) | ((uint32_t)c1 << 12) | ((uint32_t)c2 << 6);
+        out[o++] = (uint8_t)((n >> 16) & 0xFF);
+        out[o++] = (uint8_t)((n >> 8) & 0xFF);
+    } else {
+        int8_t c2 = TB_B64_DEC[(uint8_t)s[full_end + 2]];
+        int8_t c3 = TB_B64_DEC[(uint8_t)s[full_end + 3]];
+        if ((c2 | c3) < 0) {
+            if (out) {
+                js_free(ctx, out);
+            }
+            JS_FreeCString(ctx, s);
+            return JS_ThrowTypeError(ctx, "Invalid base64 string");
+        }
+        uint32_t n = ((uint32_t)c0 << 18) | ((uint32_t)c1 << 12) | ((uint32_t)c2 << 6) | (uint32_t)c3;
+        out[o++] = (uint8_t)((n >> 16) & 0xFF);
+        out[o++] = (uint8_t)((n >> 8) & 0xFF);
+        out[o++] = (uint8_t)(n & 0xFF);
+    }
+    JS_FreeCString(ctx, s);
+    return tb_new_uint8array_owned(ctx, out, out_len);
+}
+
+static const char TB_HEX_ENC[16] = "0123456789abcdef";
+
+static const int8_t TB_HEX_DEC[256] = {
+    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+     0, 1, 2, 3, 4, 5, 6, 7, 8, 9,-1,-1,-1,-1,-1,-1,
+    -1,10,11,12,13,14,15,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+    -1,10,11,12,13,14,15,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+};
+
+static JSValue js_hex_encode(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+    (void)this_val;
+    if (argc == 0) {
+        return JS_NewStringLen(ctx, "", 0);
+    }
+    const uint8_t *data = NULL;
+    size_t len = 0;
+    uint8_t *owned = NULL;
+    if (tb_extract_bytes(ctx, argv[0], &data, &len, &owned) < 0) {
+        return JS_EXCEPTION;
+    }
+    if (len == 0) {
+        if (owned) {
+            js_free(ctx, owned);
+        }
+        return JS_NewStringLen(ctx, "", 0);
+    }
+    if (len > SIZE_MAX / 2) {
+        if (owned) {
+            js_free(ctx, owned);
+        }
+        return JS_ThrowRangeError(ctx, "hex input too large");
+    }
+    size_t out_len = len * 2;
+    char *out = js_malloc(ctx, out_len);
+    if (!out) {
+        if (owned) {
+            js_free(ctx, owned);
+        }
+        return JS_EXCEPTION;
+    }
+    for (size_t i = 0; i < len; i++) {
+        uint8_t b = data[i];
+        out[i * 2] = TB_HEX_ENC[b >> 4];
+        out[i * 2 + 1] = TB_HEX_ENC[b & 0x0F];
+    }
+    JSValue res = JS_NewStringLen(ctx, out, out_len);
+    js_free(ctx, out);
+    if (owned) {
+        js_free(ctx, owned);
+    }
+    return res;
+}
+
+static JSValue js_hex_decode(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+    (void)this_val;
+    JSValueConst input = argc > 0 ? argv[0] : JS_UNDEFINED;
+    size_t len = 0;
+    const char *s = JS_ToCStringLen(ctx, &len, input);
+    if (!s) {
+        return JS_EXCEPTION;
+    }
+    if ((len & 1) != 0) {
+        JS_FreeCString(ctx, s);
+        return JS_ThrowTypeError(ctx, "Invalid hex string");
+    }
+    if (len == 0) {
+        JS_FreeCString(ctx, s);
+        return JS_NewUint8ArrayCopy(ctx, NULL, 0);
+    }
+    size_t out_len = len / 2;
+    uint8_t *out = js_malloc(ctx, out_len);
+    if (!out) {
+        JS_FreeCString(ctx, s);
+        return JS_EXCEPTION;
+    }
+    for (size_t i = 0; i < out_len; i++) {
+        int8_t hi = TB_HEX_DEC[(uint8_t)s[i * 2]];
+        int8_t lo = TB_HEX_DEC[(uint8_t)s[i * 2 + 1]];
+        if ((hi | lo) < 0) {
+            js_free(ctx, out);
+            JS_FreeCString(ctx, s);
+            return JS_ThrowTypeError(ctx, "Invalid hex string");
+        }
+        out[i] = (uint8_t)((hi << 4) | lo);
+    }
+    JS_FreeCString(ctx, s);
+    return tb_new_uint8array_owned(ctx, out, out_len);
+}
+
 static JSValue js_register_timers(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
 {
     (void)this_val;
@@ -1323,17 +1910,55 @@ static void write_exception(JSContext *ctx, JSValueConst exception)
         const char *message = JS_ToCStringLen(ctx, &message_len, message_value);
         const char *stack = JS_ToCStringLen(ctx, &stack_len, stack_value);
 
+        size_t total = 0;
         if (name && name_len > 0) {
-            tb_write_stderr((const uint8_t *)name, (int32_t)name_len);
+            total += name_len + 1;
             if (message && message_len > 0) {
-                tb_write_stderr((const uint8_t *)": ", 2);
-                tb_write_stderr((const uint8_t *)message, (int32_t)message_len);
+                total += 2 + message_len;
             }
-            tb_write_stderr((const uint8_t *)"\n", 1);
         }
         if (stack && stack_len > 0) {
-            tb_write_stderr((const uint8_t *)stack, (int32_t)stack_len);
-            tb_write_stderr((const uint8_t *)"\n", 1);
+            total += stack_len + 1;
+        }
+        if (total > 0) {
+            char small_buf[1024];
+            char *buf = total <= sizeof(small_buf) ? small_buf : malloc(total);
+            if (buf) {
+                size_t pos = 0;
+                if (name && name_len > 0) {
+                    memcpy(buf + pos, name, name_len);
+                    pos += name_len;
+                    if (message && message_len > 0) {
+                        buf[pos++] = ':';
+                        buf[pos++] = ' ';
+                        memcpy(buf + pos, message, message_len);
+                        pos += message_len;
+                    }
+                    buf[pos++] = '\n';
+                }
+                if (stack && stack_len > 0) {
+                    memcpy(buf + pos, stack, stack_len);
+                    pos += stack_len;
+                    buf[pos++] = '\n';
+                }
+                tb_write_stderr((const uint8_t *)buf, (int32_t)pos);
+                if (buf != small_buf) {
+                    free(buf);
+                }
+            } else {
+                if (name && name_len > 0) {
+                    tb_write_stderr((const uint8_t *)name, (int32_t)name_len);
+                    if (message && message_len > 0) {
+                        tb_write_stderr((const uint8_t *)": ", 2);
+                        tb_write_stderr((const uint8_t *)message, (int32_t)message_len);
+                    }
+                    tb_write_stderr((const uint8_t *)"\n", 1);
+                }
+                if (stack && stack_len > 0) {
+                    tb_write_stderr((const uint8_t *)stack, (int32_t)stack_len);
+                    tb_write_stderr((const uint8_t *)"\n", 1);
+                }
+            }
         }
 
         if (name) {
@@ -1354,8 +1979,20 @@ static void write_exception(JSContext *ctx, JSValueConst exception)
     size_t len = 0;
     const char *text = JS_ToCStringLen(ctx, &len, exception);
     if (text) {
-        tb_write_stderr((const uint8_t *)text, (int32_t)len);
-        tb_write_stderr((const uint8_t *)"\n", 1);
+        size_t total = len + 1;
+        char small_buf[1024];
+        char *buf = total <= sizeof(small_buf) ? small_buf : malloc(total);
+        if (buf) {
+            memcpy(buf, text, len);
+            buf[len] = '\n';
+            tb_write_stderr((const uint8_t *)buf, (int32_t)total);
+            if (buf != small_buf) {
+                free(buf);
+            }
+        } else {
+            tb_write_stderr((const uint8_t *)text, (int32_t)len);
+            tb_write_stderr((const uint8_t *)"\n", 1);
+        }
         JS_FreeCString(ctx, text);
     }
 }
@@ -1642,6 +2279,12 @@ int32_t tinysandbox_run(const uint8_t *input, int32_t input_len, int32_t heap_li
     set_function(ctx, "__tinysandbox_exit", js_process_exit, 1);
     set_function(ctx, "__tinysandbox_eval_module", js_eval_module, 2);
     set_function(ctx, "__tinysandbox_timers", js_register_timers, 3);
+    set_function(ctx, "__tinysandbox_utf8_encode", js_utf8_encode, 1);
+    set_function(ctx, "__tinysandbox_utf8_decode", js_utf8_decode, 1);
+    set_function(ctx, "__tinysandbox_base64_encode", js_base64_encode, 1);
+    set_function(ctx, "__tinysandbox_base64_decode", js_base64_decode, 1);
+    set_function(ctx, "__tinysandbox_hex_encode", js_hex_encode, 1);
+    set_function(ctx, "__tinysandbox_hex_decode", js_hex_decode, 1);
 
     JSValue config = JS_ParseJSON(ctx, (const char *)input, (size_t)input_len, "<tinysandbox-config>");
     if (JS_IsException(config)) {

@@ -370,44 +370,106 @@ function checkedMetadata(value, syscall, path) {
     }
     return value;
 }
+const BASE64_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+const BASE64_ENCODE_CODES = (() => {
+    const out = new Uint8Array(64);
+    for (let i = 0; i < 64; i++)
+        out[i] = BASE64_ALPHABET.charCodeAt(i);
+    return out;
+})();
+const BASE64_DECODE_LUT = (() => {
+    const out = new Int8Array(256).fill(-1);
+    for (let i = 0; i < 64; i++)
+        out[BASE64_ALPHABET.charCodeAt(i)] = i;
+    return out;
+})();
 function encodeBase64(data) {
-    const chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     const output = new Uint8Array(Math.ceil(data.byteLength / 3) * 4);
     for (let index = 0, target = 0; index < data.byteLength; index += 3) {
         const first = data[index];
         const second = index + 1 < data.byteLength ? data[index + 1] : 0;
         const third = index + 2 < data.byteLength ? data[index + 2] : 0;
         const bits = (first << 16) | (second << 8) | third;
-        output[target++] = chars.charCodeAt((bits >>> 18) & 63);
-        output[target++] = chars.charCodeAt((bits >>> 12) & 63);
-        output[target++] = index + 1 < data.byteLength ? chars.charCodeAt((bits >>> 6) & 63) : 61;
-        output[target++] = index + 2 < data.byteLength ? chars.charCodeAt(bits & 63) : 61;
+        output[target++] = BASE64_ENCODE_CODES[(bits >>> 18) & 63];
+        output[target++] = BASE64_ENCODE_CODES[(bits >>> 12) & 63];
+        output[target++] = index + 1 < data.byteLength ? BASE64_ENCODE_CODES[(bits >>> 6) & 63] : 61;
+        output[target++] = index + 2 < data.byteLength ? BASE64_ENCODE_CODES[bits & 63] : 61;
     }
     return decoder.decode(output);
 }
 function decodeBase64(value, maximumBytes = Number.MAX_SAFE_INTEGER) {
     const input = String(value);
-    if (input.length === 0)
+    const inputLen = input.length;
+    if (inputLen === 0)
         return new Uint8Array();
-    if (input.length % 4 !== 0 || !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(input)) {
+    if ((inputLen & 3) !== 0) {
         throw invalidVfsCall("tinysandbox");
     }
-    const chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    const padding = input.endsWith("==") ? 2 : input.endsWith("=") ? 1 : 0;
-    const length = input.length / 4 * 3 - padding;
+    let padding = 0;
+    if (input.charCodeAt(inputLen - 1) === 61) {
+        padding = 1;
+        if (input.charCodeAt(inputLen - 2) === 61)
+            padding = 2;
+    }
+    const length = (inputLen >>> 2) * 3 - padding;
     if (length > maximumBytes)
         throw vfsFailure(new VfsError("EFBIG"), "write");
     const output = new Uint8Array(length);
     let outputIndex = 0;
-    for (let index = 0; index < input.length; index += 4) {
-        const bits = (chars.indexOf(input[index]) << 18) | (chars.indexOf(input[index + 1]) << 12)
-            | ((input[index + 2] === "=" ? 0 : chars.indexOf(input[index + 2])) << 6)
-            | (input[index + 3] === "=" ? 0 : chars.indexOf(input[index + 3]));
+    const fullEnd = inputLen - 4;
+    for (let index = 0; index < fullEnd; index += 4) {
+        const u0 = input.charCodeAt(index);
+        const u1 = input.charCodeAt(index + 1);
+        const u2 = input.charCodeAt(index + 2);
+        const u3 = input.charCodeAt(index + 3);
+        if ((u0 | u1 | u2 | u3) > 255)
+            throw invalidVfsCall("tinysandbox");
+        const c0 = BASE64_DECODE_LUT[u0];
+        const c1 = BASE64_DECODE_LUT[u1];
+        const c2 = BASE64_DECODE_LUT[u2];
+        const c3 = BASE64_DECODE_LUT[u3];
+        if ((c0 | c1 | c2 | c3) < 0)
+            throw invalidVfsCall("tinysandbox");
+        const bits = (c0 << 18) | (c1 << 12) | (c2 << 6) | c3;
         output[outputIndex++] = (bits >>> 16) & 255;
-        if (outputIndex < output.length)
-            output[outputIndex++] = (bits >>> 8) & 255;
-        if (outputIndex < output.length)
-            output[outputIndex++] = bits & 255;
+        output[outputIndex++] = (bits >>> 8) & 255;
+        output[outputIndex++] = bits & 255;
+    }
+    const u0 = input.charCodeAt(fullEnd);
+    const u1 = input.charCodeAt(fullEnd + 1);
+    if ((u0 | u1) > 255)
+        throw invalidVfsCall("tinysandbox");
+    const c0 = BASE64_DECODE_LUT[u0];
+    const c1 = BASE64_DECODE_LUT[u1];
+    if ((c0 | c1) < 0)
+        throw invalidVfsCall("tinysandbox");
+    if (padding === 2) {
+        output[outputIndex++] = ((c0 << 2) | (c1 >>> 4)) & 255;
+    }
+    else if (padding === 1) {
+        const u2 = input.charCodeAt(fullEnd + 2);
+        if (u2 > 255)
+            throw invalidVfsCall("tinysandbox");
+        const c2 = BASE64_DECODE_LUT[u2];
+        if (c2 < 0)
+            throw invalidVfsCall("tinysandbox");
+        const bits = (c0 << 18) | (c1 << 12) | (c2 << 6);
+        output[outputIndex++] = (bits >>> 16) & 255;
+        output[outputIndex++] = (bits >>> 8) & 255;
+    }
+    else {
+        const u2 = input.charCodeAt(fullEnd + 2);
+        const u3 = input.charCodeAt(fullEnd + 3);
+        if ((u2 | u3) > 255)
+            throw invalidVfsCall("tinysandbox");
+        const c2 = BASE64_DECODE_LUT[u2];
+        const c3 = BASE64_DECODE_LUT[u3];
+        if ((c2 | c3) < 0)
+            throw invalidVfsCall("tinysandbox");
+        const bits = (c0 << 18) | (c1 << 12) | (c2 << 6) | c3;
+        output[outputIndex++] = (bits >>> 16) & 255;
+        output[outputIndex++] = (bits >>> 8) & 255;
+        output[outputIndex++] = bits & 255;
     }
     return output;
 }
@@ -456,7 +518,7 @@ function* readAll(vfs, path, maximumBytes, checkpoint = () => { }, reserveHandle
         try {
             for (;;) {
                 checkpoint();
-                const buffer = new Uint8Array(Math.min(8192, maximumBytes - Math.min(length, maximumBytes) + 1));
+                const buffer = new Uint8Array(Math.min(65536, maximumBytes - Math.min(length, maximumBytes) + 1));
                 const count = yield* callVfs(vfs, "readAt", [handle, length, buffer], "read");
                 checkpoint();
                 if (!Number.isSafeInteger(count) || count < 0 || count > buffer.byteLength)
@@ -1128,6 +1190,7 @@ export async function createEngine(wasm) {
                 host_response_read(pointer, length) {
                     const count = Math.min(length, response.byteLength);
                     read(pointer, count).set(response.subarray(0, count));
+                    response = new Uint8Array();
                     return count;
                 },
                 write_stdout(pointer, length) { return capture(stdout, pointer, length, stdoutBytes, "stdout"); },
@@ -1380,15 +1443,15 @@ function boundedJson(value, cap) {
         let length = 2;
         for (let index = 0; index < text.length; index++) {
             const code = text.charCodeAt(index);
-            if (code === 34 || code === 92 || [8, 9, 10, 12, 13].includes(code))
+            if (code >= 32 && code < 0x80)
+                length += code === 34 || code === 92 ? 2 : 1;
+            else if (code === 8 || code === 9 || code === 10 || code === 12 || code === 13)
                 length += 2;
             else if (code < 32)
                 length += 6;
-            else if (code < 0x80)
-                length++;
             else if (code < 0x800)
                 length += 2;
-            else if (code >= 0xd800 && code <= 0xdbff && text.charCodeAt(index + 1) >= 0xdc00 && text.charCodeAt(index + 1) <= 0xdfff) {
+            else if (code >= 0xd800 && code <= 0xdbff && index + 1 < text.length && text.charCodeAt(index + 1) >= 0xdc00 && text.charCodeAt(index + 1) <= 0xdfff) {
                 length += 4;
                 index++;
             }
