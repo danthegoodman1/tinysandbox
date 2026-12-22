@@ -58,7 +58,7 @@ const QUICKJS_WASM: &[u8] = include_bytes!("../../assets/quickjs.wasm");
 #[cfg(quickjs_precompiled)]
 const QUICKJS_CWASM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/quickjs.cwasm"));
 const WASM_PAGE_BYTES: usize = 64 * 1024;
-const QUICKJS_INITIAL_MEMORY_PAGES: u32 = 19;
+const QUICKJS_INITIAL_MEMORY_PAGES: u32 = 35;
 /// Granularity at which a [`BootSnapshot`] skips zeroed memory.
 const SNAPSHOT_BLOCK_BYTES: usize = 4096;
 const MAX_HOST_READ_BYTES: usize = 16 * 1024 * 1024;

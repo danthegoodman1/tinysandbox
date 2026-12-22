@@ -22,7 +22,7 @@ function thenable(value: unknown): value is PromiseLike<unknown> {
 }
 
 const PAGE_BYTES = 64 * 1024;
-const INITIAL_PAGES = 19;
+const INITIAL_PAGES = 35;
 const SNAPSHOT_BLOCK_BYTES = 4096;
 const DEFAULT_WASM_MEMORY_BYTES = 64 * 1024 * 1024;
 const DEFAULT_QUICKJS_HEAP_BYTES = 32 * 1024 * 1024;

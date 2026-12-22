@@ -998,6 +998,47 @@ console.log(f(2000))
         .await;
     assert_eq!(caught.exit_code, 0, "stderr: {}", caught.stderr);
     assert_eq!(caught.stdout, "caught true\n");
+
+    // Recursion through a builtin uses more native stack per guest byte than a
+    // plain call, so the guest's limit has to be the first one it reaches.
+    for (shape, script) in [
+        ("map", "function f() { [1].map(f) } probe(f)"),
+        ("sort", "function f() { [2, 1].sort(f); return 0 } probe(f)"),
+        (
+            "replace",
+            "function f() { return 'a'.replace(/a/g, f) } probe(f)",
+        ),
+        ("eval", "globalThis.f = () => (0, eval)('f()'); probe(f)"),
+        (
+            "reviver",
+            "function f() { return JSON.parse('[1]', f) } probe(f)",
+        ),
+        (
+            "toString",
+            "const o = { toString() { return String(o) } }; probe(() => String(o))",
+        ),
+        (
+            "getter",
+            "const o = { get x() { return o.x } }; probe(() => o.x)",
+        ),
+        (
+            "proxy",
+            "const p = new Proxy({}, { get: (t, k, r) => r[k] }); probe(() => p.x)",
+        ),
+        (
+            "join",
+            "let a = []; for (let i = 0; i < 200000; i++) a = [a]; probe(() => String(a))",
+        ),
+    ] {
+        let script = format!(
+            "function probe(run) {{ try {{ run() }} catch (err) {{ console.log(err.name) }} }}\n{script}"
+        );
+        let result = sandbox
+            .exec(&format!("js -e '{}'", shell_single_quote(&script)))
+            .await;
+        assert_eq!(result.exit_code, 0, "{shape}: {}", result.stderr);
+        assert_eq!(result.stdout, "RangeError\n", "{shape}");
+    }
 }
 
 #[tokio::test]
@@ -1799,7 +1840,7 @@ async fn js_runs_restore_clean_state_with_their_own_clock_and_random_seed() {
 
 #[tokio::test]
 async fn js_cpu_and_memory_limits_fail_cleanly() {
-    const INITIAL_WASM_MEMORY_BYTES: usize = 19 * 64 * 1024;
+    const INITIAL_WASM_MEMORY_BYTES: usize = 35 * 64 * 1024;
     const OOM_LIMIT_BYTES: usize = 4 * 1024 * 1024;
 
     // Epoch interruption should stop tight loops promptly with the same 124
@@ -1823,7 +1864,7 @@ async fn js_cpu_and_memory_limits_fail_cleanly() {
     let peak = oom.metrics.peak_wasm_memory_bytes.unwrap_or_default();
     assert!(
         peak > INITIAL_WASM_MEMORY_BYTES,
-        "the allocation bomb must grow past the 19-page module before reaching the limit; peak={peak}"
+        "the allocation bomb must grow past the 35-page module before reaching the limit; peak={peak}"
     );
     assert!(peak <= OOM_LIMIT_BYTES);
 
@@ -1885,7 +1926,7 @@ async fn js_shared_portable_corpus_runs_under_wasmtime() {
 
 #[tokio::test]
 async fn js_wasmtime_bounds_source_global_responses_and_output_before_copy() {
-    const INITIAL_BYTES: usize = 19 * 64 * 1024;
+    const INITIAL_BYTES: usize = 35 * 64 * 1024;
 
     let oversized_source = format!("js -e '{}'", "x".repeat(INITIAL_BYTES + 1));
     let source = Sandbox::builder()
@@ -2581,7 +2622,7 @@ async fn js_reports_peak_wasm_memory_on_timeout() {
     let result = sandbox.exec("js -e 'while (true) {}'").await;
     assert_eq!(result.exit_code, 124, "stderr: {}", result.stderr);
     assert!(
-        result.metrics.peak_wasm_memory_bytes.unwrap_or(0) >= 19 * 64 * 1024,
+        result.metrics.peak_wasm_memory_bytes.unwrap_or(0) >= 35 * 64 * 1024,
         "expected non-zero peak_wasm_memory_bytes on timeout, got {:?}",
         result.metrics.peak_wasm_memory_bytes
     );
