@@ -1770,6 +1770,34 @@ async fn js_pipeline_and_redirects_use_command_stdio() {
 }
 
 #[tokio::test]
+async fn js_runs_restore_clean_state_with_their_own_clock_and_random_seed() {
+    let sandbox = Sandbox::builder().build();
+    let polluted = sandbox
+        .exec("js -e 'globalThis.leak = 1; Array.prototype.leak = 1; console.log = null; setTimeout = null; process.env.LEAK = 1'")
+        .await;
+    assert_eq!(polluted.exit_code, 0, "{}", polluted.stderr);
+    let clean = sandbox
+        .exec("js -e 'console.log(typeof leak, [].leak, typeof setTimeout, process.env.LEAK)'")
+        .await;
+    assert_eq!(clean.exit_code, 0, "{}", clean.stderr);
+    assert_eq!(clean.stdout, "undefined undefined function undefined\n");
+
+    // Boot sees a stopped clock, so a value it left behind would read as zero.
+    let mut randoms = std::collections::BTreeSet::new();
+    for _ in 0..8 {
+        let result = sandbox
+            .exec("js -e 'console.log(JSON.stringify([Math.random(), performance.timeOrigin, performance.now()]))'")
+            .await;
+        assert_eq!(result.exit_code, 0, "{}", result.stderr);
+        let [random, origin, now]: [f64; 3] = serde_json::from_str(&result.stdout).unwrap();
+        assert!(origin > 0.0, "stale time origin: {origin}");
+        assert!((0.0..30_000.0).contains(&now), "stale clock: {now}");
+        randoms.insert(random.to_bits());
+    }
+    assert_eq!(randoms.len(), 8, "runs repeated a Math.random() sequence");
+}
+
+#[tokio::test]
 async fn js_cpu_and_memory_limits_fail_cleanly() {
     const INITIAL_WASM_MEMORY_BYTES: usize = 19 * 64 * 1024;
     const OOM_LIMIT_BYTES: usize = 4 * 1024 * 1024;
@@ -1795,7 +1823,7 @@ async fn js_cpu_and_memory_limits_fail_cleanly() {
     let peak = oom.metrics.peak_wasm_memory_bytes.unwrap_or_default();
     assert!(
         peak > INITIAL_WASM_MEMORY_BYTES,
-        "the allocation bomb must instantiate the 19-page module and grow it before reaching the limit; peak={peak}"
+        "the allocation bomb must grow past the 19-page module before reaching the limit; peak={peak}"
     );
     assert!(peak <= OOM_LIMIT_BYTES);
 

@@ -80,8 +80,14 @@ containing only the playground, `runtime.js`, and `quickjs.wasm`.
 initial/peak wasm memory bytes. Its defaults are a 64 MiB wasm maximum, 32 MiB
 QuickJS heap, 30 second monotonic deadline, and 1 MiB each for source, serialized
 host responses, stdout, and stderr. A `wasmMemoryBytes` value below the artifact
-minimum of 1,245,184 bytes is rejected before instantiation. Non-page-aligned
-values are rounded down for the actual WebAssembly maximum.
+minimum of 1,245,184 bytes is rejected before instantiation. A booted guest needs
+1,572,864 bytes, so a run capped between the two exits 1 with a memory-limit
+error. Non-page-aligned values are rounded down for the actual WebAssembly
+maximum.
+
+An engine boots QuickJS once, on its first run, and keeps a copy of that guest's
+memory. Each run restores the copy into its own instance and memory, so runs share
+no mutable state.
 
 Global names use dot-separated JavaScript identifier segments. A global's first
 argument is the guest value; a second context argument exposes `signal`,

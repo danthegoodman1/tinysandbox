@@ -22,6 +22,10 @@
 //! runtime loads that embedded artifact, falling back to compiling the fixed
 //! Wasm module when necessary. Applications configure the sandbox, not the
 //! engine or native artifacts.
+//!
+//! The first run also boots one guest (QuickJS context plus shim glue) and keeps
+//! a copy of its linear memory. Every run restores that copy into its own store
+//! and memory, so runs share the cost of booting and no mutable state.
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -55,6 +59,8 @@ const QUICKJS_WASM: &[u8] = include_bytes!("../../assets/quickjs.wasm");
 const QUICKJS_CWASM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/quickjs.cwasm"));
 const WASM_PAGE_BYTES: usize = 64 * 1024;
 const QUICKJS_INITIAL_MEMORY_PAGES: u32 = 19;
+/// Granularity at which a [`BootSnapshot`] skips zeroed memory.
+const SNAPSHOT_BLOCK_BYTES: usize = 4096;
 const MAX_HOST_READ_BYTES: usize = 16 * 1024 * 1024;
 const OUTPUT_CHUNK_BYTES: usize = 16 * 1024;
 const OUTPUT_CHANNEL_CAPACITY: usize = 8;
@@ -374,18 +380,20 @@ fn run_quickjs_inner(
     store.epoch_deadline_trap();
 
     let max_pages = (limits.wasm_memory_bytes / WASM_PAGE_BYTES).min(65_536);
-    if max_pages < QUICKJS_INITIAL_MEMORY_PAGES as usize {
+    if max_pages < compiled.snapshot.pages as usize {
         return Err(wasmtime::Error::msg(
             "tinysandbox wasm memory limit exceeded",
         ));
     }
     let memory = Memory::new(
         &mut store,
-        MemoryType::new(QUICKJS_INITIAL_MEMORY_PAGES, Some(max_pages as u32)),
+        MemoryType::new(compiled.snapshot.pages, Some(max_pages as u32)),
     )?;
     let mut linker = compiled.linker.clone();
     linker.define(&mut store, "env", "memory", memory)?;
     let instance = linker.instantiate(&mut store, &compiled.module)?;
+    // Instantiation writes the module's data segments, so restore after it.
+    compiled.snapshot.restore(&mut store, memory)?;
     let memory = instance
         .get_memory(&mut store, "memory")
         .ok_or_else(|| wasmtime::Error::msg("quickjs wasm did not export memory"))?;
@@ -644,6 +652,71 @@ struct CompiledRuntime {
     engine: Engine,
     module: Module,
     linker: Linker<HostState>,
+    snapshot: BootSnapshot,
+}
+
+/// Linear memory of a guest that has booted and has seen no run input.
+struct BootSnapshot {
+    pages: u32,
+    /// Non-zero regions, each with its offset. Fresh memory is already zeroed.
+    regions: Vec<(usize, Vec<u8>)>,
+}
+
+impl BootSnapshot {
+    fn capture(engine: &Engine, module: &Module) -> wasmtime::Result<Self> {
+        let mut store = Store::new(engine, ());
+        // Boot runs our fixed glue, so it needs no deadline.
+        store.set_epoch_deadline(u64::MAX / 2);
+        let memory = Memory::new(
+            &mut store,
+            MemoryType::new(QUICKJS_INITIAL_MEMORY_PAGES, None),
+        )?;
+        let mut linker = Linker::new(engine);
+        linker.define(&mut store, "env", "memory", memory)?;
+        linker.func_wrap("tinysandbox", "should_interrupt", || -> i32 { 0 })?;
+        // A fixed clock keeps the snapshot deterministic. Each run reads the real
+        // one when it starts.
+        linker.func_wrap(
+            "wasi_snapshot_preview1",
+            "clock_time_get",
+            move |mut caller: Caller<'_, ()>, _id: i32, _precision: i64, result: i32| {
+                memory.write(&mut caller, ptr_usize(result)?, &0_u64.to_le_bytes())?;
+                wasmtime::Result::Ok(WASI_ERRNO_SUCCESS)
+            },
+        )?;
+        linker.define_unknown_imports_as_traps(module)?;
+        let instance = linker.instantiate(&mut store, module)?;
+        let boot = instance.get_typed_func::<(), i32>(&mut store, "tinysandbox_boot")?;
+        if boot.call(&mut store, ())? != 0 {
+            return Err(wasmtime::Error::msg("quickjs guest failed to boot"));
+        }
+
+        let data = memory.data(&store);
+        let mut regions: Vec<(usize, Vec<u8>)> = Vec::new();
+        for (index, block) in data.chunks(SNAPSHOT_BLOCK_BYTES).enumerate() {
+            if block.iter().all(|byte| *byte == 0) {
+                continue;
+            }
+            let offset = index * SNAPSHOT_BLOCK_BYTES;
+            match regions.last_mut() {
+                Some((start, bytes)) if *start + bytes.len() == offset => {
+                    bytes.extend_from_slice(block);
+                }
+                _ => regions.push((offset, block.to_vec())),
+            }
+        }
+        Ok(Self {
+            pages: u32::try_from(memory.size(&store))?,
+            regions,
+        })
+    }
+
+    fn restore(&self, store: &mut Store<HostState>, memory: Memory) -> wasmtime::Result<()> {
+        for (offset, bytes) in &self.regions {
+            memory.write(&mut *store, *offset, bytes)?;
+        }
+        Ok(())
+    }
 }
 
 static RUNTIME: OnceLock<wasmtime::Result<CompiledRuntime>> = OnceLock::new();
@@ -656,10 +729,12 @@ fn compiled_runtime() -> wasmtime::Result<&'static CompiledRuntime> {
             let mut linker = Linker::new(&engine);
             define_tinysandbox_imports(&mut linker)?;
             define_wasi_imports(&mut linker)?;
+            let snapshot = BootSnapshot::capture(&engine, &module)?;
             Ok(CompiledRuntime {
                 engine,
                 module,
                 linker,
+                snapshot,
             })
         })
         .as_ref()

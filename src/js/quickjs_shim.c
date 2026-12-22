@@ -5,7 +5,7 @@
 #include "quickjs.h"
 
 #define TINYSANDBOX_QUICKJS_STACK_SIZE (768 * 1024)
-#define TINYSANDBOX_ABI_VERSION 15
+#define TINYSANDBOX_ABI_VERSION 16
 
 /* Host answer to a call: the response is staged, or it will arrive later. */
 #define TB_HOST_INLINE 0
@@ -37,6 +37,9 @@ int32_t tb_write_stderr(const uint8_t *ptr, int32_t len);
 
 __attribute__((import_module("tinysandbox"), import_name("should_interrupt")))
 int32_t tb_should_interrupt(void);
+
+/* Added to quickjs.c by scripts/build-quickjs-wasm.sh. */
+void JS_ReseedMathRandom(JSContext *ctx);
 
 static int quickjs_should_interrupt(JSRuntime *rt, void *opaque)
 {
@@ -75,9 +78,13 @@ typedef struct {
     UnhandledRejectionState rejections;
     PendingCall pending[TB_MAX_PENDING];
     int pending_count;
+    /* tinysandbox_boot finished and no run has used the guest yet. */
+    int booted;
     int active;
     /* process.exit() was called: nothing else in the program may run. */
     int exited;
+    /* The glue's entry point: takes the run's config, returns runMain. */
+    JSValue configure;
     /* The entry script's completion promise, settled when its top-level code
      * finishes, including any top-level await. */
     JSValue main;
@@ -117,7 +124,8 @@ static const char TINYSANDBOX_GLUE[] =
 "  const base64Decode = globalThis.__tinysandbox_base64_decode\n"
 "  const hexEncode = globalThis.__tinysandbox_hex_encode\n"
 "  const hexDecode = globalThis.__tinysandbox_hex_decode\n"
-"  const config = globalThis.__tinysandboxConfig\n"
+"  // Boot evaluates this whole script; configure() supplies the run's config.\n"
+"  let config\n"
 "  delete globalThis.__tinysandbox_host_call\n"
 "  delete globalThis.__tinysandbox_stdout\n"
 "  delete globalThis.__tinysandbox_stderr\n"
@@ -130,7 +138,6 @@ static const char TINYSANDBOX_GLUE[] =
 "  delete globalThis.__tinysandbox_base64_decode\n"
 "  delete globalThis.__tinysandbox_hex_encode\n"
 "  delete globalThis.__tinysandbox_hex_decode\n"
-"  delete globalThis.__tinysandboxConfig\n"
 "  function lower(code) { return String(code || '').toLowerCase().replace(/^e/, '') }\n"
 "  function normalizeEncoding(encoding) {\n"
 "    const enc = encoding === undefined || encoding === null ? 'utf8' : lower(encoding)\n"
@@ -988,15 +995,19 @@ static const char TINYSANDBOX_GLUE[] =
 "    return rest.length === 0 ? first : `${first} ${rest.join(' ')}`\n"
 "  }\n"
 "  function line(args) { return format(args) + '\\n' }\n"
-"  if (config.vfs) globalThis.Buffer = Buffer\n"
 "  globalThis.Headers = Headers\n"
 "  globalThis.Response = Response\n"
 "  globalThis.fetch = fetch\n"
 "  globalThis.console = { log: (...args) => writeStdout(line(args)), info: (...args) => writeStdout(line(args)), error: (...args) => writeStderr(line(args)), warn: (...args) => writeStderr(line(args)) }\n"
 "  Object.assign(globalThis, { setTimeout, clearTimeout, setInterval, clearInterval, setImmediate, clearImmediate })\n"
-"  globalThis.process = { argv: config.argv, env: config.env, cwd: () => config.cwd, exit: code => exit(code === undefined ? 0 : Number(code) || 0) }\n"
-"  if (Array.isArray(config.globals) && config.globals.length > 0) installGlobals(config.globals)\n"
-"  return runMain\n"
+"  function configure(runConfig) {\n"
+"    config = runConfig\n"
+"    if (config.vfs) globalThis.Buffer = Buffer\n"
+"    globalThis.process = { argv: config.argv, env: config.env, cwd: () => config.cwd, exit: code => exit(code === undefined ? 0 : Number(code) || 0) }\n"
+"    if (Array.isArray(config.globals) && config.globals.length > 0) installGlobals(config.globals)\n"
+"    return runMain\n"
+"  }\n"
+"  return configure\n"
 "})()\n";
 
 __attribute__((export_name("tinysandbox_alloc")))
@@ -2043,32 +2054,10 @@ static int32_t drain_pending_jobs(JSRuntime *rt, JSContext *ctx, UnhandledReject
     return 0;
 }
 
-/* Frees the guest. Every exit path funnels here so the runtime, context and
- * rejection list are released exactly once regardless of where it ended. */
+/* Ends the guest. The host discards the instance after one run, and the QuickJS
+ * heap goes with its linear memory, so there is nothing to free. */
 static int32_t session_finish(int32_t code)
 {
-    JSContext *ctx = tb_session.ctx;
-    for (int32_t i = 0; i < TB_MAX_PENDING; i++) {
-        if (tb_session.pending[i].in_use) {
-            JS_FreeValue(ctx, tb_session.pending[i].resolve);
-            JS_FreeValue(ctx, tb_session.pending[i].reject);
-            tb_session.pending[i].in_use = 0;
-        }
-    }
-    tb_session.pending_count = 0;
-    JS_FreeValue(ctx, tb_session.main);
-    JS_FreeValue(ctx, tb_session.timer_delay);
-    JS_FreeValue(ctx, tb_session.timer_begin);
-    JS_FreeValue(ctx, tb_session.timer_run);
-    tb_session.main = JS_UNDEFINED;
-    tb_session.timer_delay = JS_UNDEFINED;
-    tb_session.timer_begin = JS_UNDEFINED;
-    tb_session.timer_run = JS_UNDEFINED;
-    clear_unhandled_rejections(ctx, &tb_session.rejections);
-    JS_FreeContext(ctx);
-    JS_FreeRuntime(tb_session.rt);
-    tb_session.ctx = NULL;
-    tb_session.rt = NULL;
     tb_session.active = 0;
     return code;
 }
@@ -2234,14 +2223,15 @@ int32_t tinysandbox_resolve(int32_t call_id)
     return session_settle(code);
 }
 
-__attribute__((export_name("tinysandbox_run")))
-int32_t tinysandbox_run(const uint8_t *input, int32_t input_len, int32_t heap_limit)
+/* Builds the state every run shares: the runtime, the context, and the glue. The
+ * host boots one guest, keeps a copy of its linear memory, and restores that copy
+ * into a fresh instance for each run. Boot takes no run input, and
+ * tinysandbox_run refreshes whatever boot derives from a host clock. */
+__attribute__((export_name("tinysandbox_boot")))
+int32_t tinysandbox_boot(void)
 {
-    if (tb_session.active) {
-        tb_write_stderr((const uint8_t *)"quickjs: a guest is already running\n", 36);
-        return 1;
-    }
     memset(&tb_session, 0, sizeof(tb_session));
+    tb_session.configure = JS_UNDEFINED;
     tb_session.main = JS_UNDEFINED;
     tb_session.timer_delay = JS_UNDEFINED;
     tb_session.timer_begin = JS_UNDEFINED;
@@ -2252,26 +2242,20 @@ int32_t tinysandbox_run(const uint8_t *input, int32_t input_len, int32_t heap_li
         tb_write_stderr((const uint8_t *)"quickjs: failed to create runtime\n", 34);
         return 1;
     }
-    if (heap_limit > 0) {
-        JS_SetMemoryLimit(rt, (size_t)heap_limit);
-    }
     JS_SetMaxStackSize(rt, TINYSANDBOX_QUICKJS_STACK_SIZE);
     JS_SetInterruptHandler(rt, quickjs_should_interrupt, NULL);
     JS_UpdateStackTop(rt);
     tb_session.rt = rt;
-    /* Session-owned, not a stack local: the runtime keeps this address and now
+    /* Session-owned, not a stack local: the runtime keeps this address and
      * outlives the call that installed it. */
     JS_SetHostPromiseRejectionTracker(rt, promise_rejection_tracker, &tb_session.rejections);
 
     JSContext *ctx = JS_NewContext(rt);
     if (!ctx) {
-        JS_FreeRuntime(rt);
-        tb_session.rt = NULL;
         tb_write_stderr((const uint8_t *)"quickjs: failed to create context\n", 34);
         return 1;
     }
     tb_session.ctx = ctx;
-    tb_session.active = 1;
 
     set_function(ctx, "__tinysandbox_host_call", js_host_call, 3);
     set_function(ctx, "__tinysandbox_stdout", js_write_stdout, 1);
@@ -2286,17 +2270,44 @@ int32_t tinysandbox_run(const uint8_t *input, int32_t input_len, int32_t heap_li
     set_function(ctx, "__tinysandbox_hex_encode", js_hex_encode, 1);
     set_function(ctx, "__tinysandbox_hex_decode", js_hex_decode, 1);
 
+    JSValue configure = JS_Eval(ctx, TINYSANDBOX_GLUE, strlen(TINYSANDBOX_GLUE), "<tinysandbox>", JS_EVAL_TYPE_GLOBAL);
+    if (JS_IsException(configure)) {
+        return handle_eval_result(ctx, configure);
+    }
+    tb_session.configure = configure;
+    tb_session.booted = 1;
+    return 0;
+}
+
+/* Runs one script in a booted guest. Each instance serves a single run. */
+__attribute__((export_name("tinysandbox_run")))
+int32_t tinysandbox_run(const uint8_t *input, int32_t input_len, int32_t heap_limit)
+{
+    if (!tb_session.booted) {
+        tb_write_stderr((const uint8_t *)"quickjs: the guest is not booted\n", 33);
+        return 1;
+    }
+    tb_session.booted = 0;
+    tb_session.active = 1;
+    JSRuntime *rt = tb_session.rt;
+    JSContext *ctx = tb_session.ctx;
+
+    JS_UpdateStackTop(rt);
+    /* Boot seeded Math.random() and set performance's time origin once for every
+     * run that shares the snapshot. Give this run its own. */
+    JS_ReseedMathRandom(ctx);
+    JS_AddPerformance(ctx);
+    if (heap_limit > 0) {
+        JS_SetMemoryLimit(rt, (size_t)heap_limit);
+    }
+
     JSValue config = JS_ParseJSON(ctx, (const char *)input, (size_t)input_len, "<tinysandbox-config>");
     if (JS_IsException(config)) {
         int32_t code = handle_eval_result(ctx, config);
         return session_finish(code);
     }
 
-    JSValue global = JS_GetGlobalObject(ctx);
-    JS_SetPropertyStr(ctx, global, "__tinysandboxConfig", JS_DupValue(ctx, config));
-    JS_FreeValue(ctx, global);
-
-    JSValue run_main = JS_Eval(ctx, TINYSANDBOX_GLUE, strlen(TINYSANDBOX_GLUE), "<tinysandbox>", JS_EVAL_TYPE_GLOBAL);
+    JSValue run_main = JS_Call(ctx, tb_session.configure, JS_UNDEFINED, 1, (JSValueConst *)&config);
     if (JS_IsException(run_main)) {
         int32_t code = handle_eval_result(ctx, run_main);
         JS_FreeValue(ctx, config);

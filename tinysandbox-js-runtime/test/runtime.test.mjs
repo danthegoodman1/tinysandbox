@@ -44,6 +44,34 @@ test("creates fresh physical state for every run", async () => {
   assert.ok(isolated.peakWasmMemoryBytes >= QUICKJS_INITIAL_MEMORY_BYTES);
 });
 
+test("restores clean state with a per-run clock and random seed", async () => {
+  const engine = await createEngine(bytes);
+  const polluted = await engine.runCode("Array.prototype.leak = 1; console.log = null; setTimeout = null");
+  assert.equal(polluted.exitCode, 0, polluted.stderr);
+  assert.equal((await engine.runCode("console.log([].leak, typeof setTimeout)")).stdout, "undefined function\n");
+
+  // Boot sees a stopped clock, so a value it left behind would read as zero.
+  const randoms = new Set();
+  for (let run = 0; run < 8; run++) {
+    const result = await engine.runCode("console.log(JSON.stringify([Math.random(), performance.timeOrigin, performance.now()]))");
+    const [random, origin, now] = JSON.parse(result.stdout);
+    assert.ok(origin > 0, `stale time origin: ${origin}`);
+    assert.ok(now >= 0 && now < 30_000, `stale clock: ${now}`);
+    randoms.add(random);
+    // Date.now() seeds the guest at millisecond resolution on this host.
+    await new Promise((resolve) => setTimeout(resolve, 2));
+  }
+  assert.equal(randoms.size, 8, "runs repeated a Math.random() sequence");
+});
+
+test("reports a memory limit when a booted guest does not fit", async () => {
+  const engine = await createEngine(bytes);
+  const result = await engine.runCode("", { wasmMemoryBytes: QUICKJS_INITIAL_MEMORY_BYTES });
+  assert.equal(result.exitCode, 1);
+  assert.equal(result.stderr, "js: wasm memory limit exceeded\n");
+  assert.ok(result.peakWasmMemoryBytes <= QUICKJS_INITIAL_MEMORY_BYTES);
+});
+
 test("runs the shared Rust/V8 corpus", async () => {
   const engine = await createEngine(bytes);
   for (const item of corpus) {
