@@ -2,7 +2,7 @@
 
 const { readFileSync } = require('node:fs')
 
-const packageVersion = '0.9.1'
+const packageVersion = '0.9.2'
 const loadErrors = []
 
 function isMusl() {
