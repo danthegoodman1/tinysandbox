@@ -21,13 +21,14 @@ network, process, or environment capability; time comes from one explicit import
 - Commit: `fd0a0210b7be00957751871e7e01b8291268fc29`
 - Toolchain: WASI SDK `27.0`, `wasm32-wasip1`, downloaded from https://github.com/WebAssembly/wasi-sdk/releases/tag/wasi-sdk-27
 - Host used for the checked-in artifact: Linux x86_64, WASI SDK asset `wasi-sdk-27.0-x86_64-linux.tar.gz`. The same host rebuilt the previous (ABI 13, macOS arm64) artifact byte for byte.
-- Build flags: `-Oz -DNDEBUG -D_GNU_SOURCE -DTINYSANDBOX_WASI_STACK_LIMIT -mexec-model=reactor`, linked with `--allow-undefined`, `--import-memory`, `-z stack-size=1048576`, explicit exports `tinysandbox_alloc`, `tinysandbox_free`, `tinysandbox_abi_version`, `tinysandbox_run`, `tinysandbox_resolve`, `tinysandbox_timer_delay`, `tinysandbox_wake`, and the imported memory, then stripped with `llvm-strip`
-- Source patch: the build script enables QuickJS's stack-limit branch under WASI so `JS_SetMaxStackSize` raises catchable `RangeError` exceptions before wasmtime stack traps.
+- Build flags: `-Oz -DNDEBUG -D_GNU_SOURCE -DTINYSANDBOX_WASI_STACK_LIMIT -mexec-model=reactor`, linked with `--allow-undefined`, `--import-memory`, `-z stack-size=1048576`, explicit exports `tinysandbox_alloc`, `tinysandbox_free`, `tinysandbox_abi_version`, `tinysandbox_boot`, `tinysandbox_run`, `tinysandbox_resolve`, `tinysandbox_timer_delay`, `tinysandbox_wake`, and the imported memory, then stripped with `llvm-strip`
+- Source patches: the build script enables QuickJS's stack-limit branch under WASI so `JS_SetMaxStackSize` raises catchable `RangeError` exceptions before wasmtime stack traps, and appends `JS_ReseedMathRandom` so each run gets its own `Math.random()` seed
 - QuickJS stack limit: 786,432 bytes (`768 KiB`), leaving headroom inside the linked 1 MiB C stack
 - QuickJS sources linked: `quickjs.c`, `dtoa.c`, `libregexp.c`, `libunicode.c`
 - Tinysandbox shim: `src/js/quickjs_shim.c`
-- Artifact: 647,334 bytes, SHA-256 `7fedc06d7ed199f162acf5d264cf76fd24fa47067afa586a9ac250c6e91d22b5`
+- Artifact: 647,357 bytes, SHA-256 `afe344619526ff69c04579801d22b56717e3c1a0fa5dbe72130cbf85340613a7`
 - Initial linear memory: 19 WebAssembly pages, 1,245,184 bytes (1.1875 MiB)
+- Booted linear memory: 24 WebAssembly pages, 1,572,864 bytes (1.5 MiB)
 
 Inspect the artifact without installing `wasm-tools` or another package:
 
@@ -55,7 +56,7 @@ a fresh bounded imported memory per run and consume these same bytes. The
 interrupt import is a synchronous monotonic-deadline check in V8; Wasmtime also
 retains epoch interruption as defense in depth.
 
-The artifact exports `tinysandbox_abi_version()`, currently `15`. The portable
+The artifact exports `tinysandbox_abi_version()`, currently `16`. The portable
 host checks that marker, the exact import/export contract and exported function
 arities, then performs a fixed-minimum/full-wasm32-maximum probe instantiation
 before accepting either bytes or a precompiled module. Two independent final
@@ -91,4 +92,12 @@ waits for whichever comes first: a host call settles, which it delivers with
 `tinysandbox_resolve`, or the delay passes, after which it calls
 `tinysandbox_wake`. Both Wasmtime and the portable host now wait concurrently
 for deferred host calls (`global`, `fetch`, `fs.promises`) and guest timers.
-Two rebuilds on Linux x86_64 produced the current SHA-256 above byte for byte.
+
+ABI 16 splits startup into `tinysandbox_boot` and `tinysandbox_run`. Boot takes no
+input and builds the QuickJS context and glue, which are the same for every run.
+A host boots one guest, copies its linear memory, and restores that copy into a
+fresh instance and memory before each `tinysandbox_run`. The run then reseeds
+`Math.random()` and resets `performance` from the host clock. An instance serves
+one run, and the host discards its memory afterwards, so the guest frees nothing
+at exit. Two rebuilds on Linux x86_64 produced the current SHA-256 above byte for
+byte.

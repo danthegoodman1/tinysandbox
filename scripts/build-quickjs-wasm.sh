@@ -55,6 +55,19 @@ if old in text:
     path.write_text(text.replace(old, new, 1))
 elif new not in text:
     raise SystemExit("quickjs.c stack-limit patch target not found")
+
+# The shim restores a booted heap for every run, so it needs to reseed
+# Math.random(), whose state is private to quickjs.c.
+text = path.read_text()
+reseed = """
+void JS_ReseedMathRandom(JSContext *ctx);
+void JS_ReseedMathRandom(JSContext *ctx)
+{
+    js_random_init(ctx);
+}
+"""
+if reseed not in text:
+    path.write_text(text + reseed)
 PY
 
 CC="${SDK_DIR}/bin/clang"
@@ -80,6 +93,7 @@ TMP_OUT="${WORK}/quickjs-tinysandbox.wasm"
   -Wl,--export=tinysandbox_alloc \
   -Wl,--export=tinysandbox_free \
   -Wl,--export=tinysandbox_abi_version \
+  -Wl,--export=tinysandbox_boot \
   -Wl,--export=tinysandbox_run \
   -Wl,--export=tinysandbox_resolve \
   -Wl,--export=tinysandbox_timer_delay \

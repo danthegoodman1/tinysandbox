@@ -8,6 +8,7 @@ type GuestExports = WebAssembly.Exports & {
   tinysandbox_abi_version(): number;
   tinysandbox_alloc(length: number): number;
   tinysandbox_free(pointer: number): void;
+  tinysandbox_boot(): number;
   tinysandbox_run(pointer: number, length: number, heap: number): number;
   tinysandbox_resolve(callId: number): number;
   tinysandbox_timer_delay(): number;
@@ -22,6 +23,7 @@ function thenable(value: unknown): value is PromiseLike<unknown> {
 
 const PAGE_BYTES = 64 * 1024;
 const INITIAL_PAGES = 19;
+const SNAPSHOT_BLOCK_BYTES = 4096;
 const DEFAULT_WASM_MEMORY_BYTES = 64 * 1024 * 1024;
 const DEFAULT_QUICKJS_HEAP_BYTES = 32 * 1024 * 1024;
 const DEFAULT_TIMEOUT_MS = 30_000;
@@ -41,7 +43,7 @@ const RESERVED_GLOBALS = new Set([
   "exports", "fetch", "globalThis", "module", "process", "require",
   "setTimeout", "clearTimeout", "setInterval", "clearInterval", "setImmediate", "clearImmediate",
 ]);
-const ABI_VERSION = 15;
+const ABI_VERSION = 16;
 /* Host answer to a guest call: response staged now, or settled later. */
 const HOST_INLINE = 0;
 const HOST_DEFERRED = 1;
@@ -68,6 +70,7 @@ const REQUIRED_EXPORTS = [
   "tinysandbox_abi_version:function",
   "tinysandbox_alloc:function",
   "tinysandbox_free:function",
+  "tinysandbox_boot:function",
   "tinysandbox_run:function",
   "tinysandbox_resolve:function",
   "tinysandbox_timer_delay:function",
@@ -158,24 +161,66 @@ function requireArtifactAbi(module: WebAssembly.Module) {
   if (JSON.stringify(actualExports) !== JSON.stringify(REQUIRED_EXPORTS)) throw new TypeError(`incompatible QuickJS wasm exports: ${actualExports.join(", ")}`);
 }
 
+/* Instantiates the guest without a host, to probe or boot it. */
+function hostlessInstance(module: WebAssembly.Module, memory: WebAssembly.Memory) {
+  const zero = () => 0;
+  return new WebAssembly.Instance(module, {
+    env: { memory },
+    tinysandbox: { host_call: zero, host_response_len: zero, host_response_read: zero, should_interrupt: zero, write_stderr: zero, write_stdout: zero },
+    wasi_snapshot_preview1: {
+      // A fixed clock keeps a boot snapshot deterministic. Each run reads the
+      // real one when it starts.
+      clock_time_get(_clockId: number, _precision: bigint, pointer: number) {
+        new DataView(memory.buffer).setBigUint64(pointer, 0n, true);
+        return 0;
+      },
+      fd_close: zero, fd_fdstat_get: zero, fd_seek: zero, fd_write: zero,
+    },
+  });
+}
+
 function probeArtifactAbi(module: WebAssembly.Module) {
   const memory = new WebAssembly.Memory({ initial: INITIAL_PAGES, maximum: 65_536 });
-  const zero = () => 0;
   let instance;
   try {
-    instance = new WebAssembly.Instance(module, {
-      env: { memory },
-      tinysandbox: { host_call: zero, host_response_len: zero, host_response_read: zero, should_interrupt: zero, write_stderr: zero, write_stdout: zero },
-      wasi_snapshot_preview1: { clock_time_get: zero, fd_close: zero, fd_fdstat_get: zero, fd_seek: zero, fd_write: zero },
-    });
+    instance = hostlessInstance(module, memory);
   } catch (error) {
     throw new TypeError(`incompatible QuickJS wasm memory contract: ${error instanceof Error ? error.message : String(error)}`);
   }
   if (instance.exports.memory !== memory) throw new TypeError("incompatible QuickJS wasm: env.memory is not re-exported");
-  for (const [name, arity] of [["tinysandbox_abi_version", 0], ["tinysandbox_alloc", 1], ["tinysandbox_free", 1], ["tinysandbox_run", 3], ["tinysandbox_resolve", 1], ["tinysandbox_timer_delay", 0], ["tinysandbox_wake", 0]] as const) {
+  for (const [name, arity] of [["tinysandbox_abi_version", 0], ["tinysandbox_alloc", 1], ["tinysandbox_free", 1], ["tinysandbox_boot", 0], ["tinysandbox_run", 3], ["tinysandbox_resolve", 1], ["tinysandbox_timer_delay", 0], ["tinysandbox_wake", 0]] as const) {
     if ((instance.exports[name] as Function).length !== arity) throw new TypeError(`incompatible QuickJS wasm export signature '${name}'`);
   }
   if ((instance.exports as GuestExports).tinysandbox_abi_version() !== ABI_VERSION) throw new TypeError(`incompatible QuickJS wasm ABI version; expected ${ABI_VERSION}`);
+}
+
+/* Linear memory of a guest that has booted and has seen no run input. Regions
+ * hold only non-zero blocks, since fresh memory is already zeroed. */
+type BootSnapshot = { pages: number; regions: { offset: number; bytes: Uint8Array }[] };
+
+function captureBootSnapshot(module: WebAssembly.Module): BootSnapshot {
+  const memory = new WebAssembly.Memory({ initial: INITIAL_PAGES, maximum: 65_536 });
+  const exports = hostlessInstance(module, memory).exports as GuestExports;
+  if (typeof exports._initialize === "function") exports._initialize();
+  if (exports.tinysandbox_boot() !== 0) throw new Error("QuickJS guest failed to boot");
+  const data = new Uint8Array(memory.buffer);
+  const regions: BootSnapshot["regions"] = [];
+  let start = -1;
+  for (let offset = 0; offset <= data.length; offset += SNAPSHOT_BLOCK_BYTES) {
+    const used = offset < data.length && data.subarray(offset, offset + SNAPSHOT_BLOCK_BYTES).some((byte) => byte !== 0);
+    if (used && start < 0) start = offset;
+    if (!used && start >= 0) {
+      regions.push({ offset: start, bytes: data.slice(start, offset) });
+      start = -1;
+    }
+  }
+  return { pages: data.length / PAGE_BYTES, regions };
+}
+
+function restoreBootSnapshot(snapshot: BootSnapshot, memory: WebAssembly.Memory) {
+  if (memory.buffer.byteLength < snapshot.pages * PAGE_BYTES) throw new WebAssembly.RuntimeError("memory cannot hold a booted guest");
+  const data = new Uint8Array(memory.buffer);
+  for (const { offset, bytes } of snapshot.regions) data.set(bytes, offset);
 }
 
 function writeU32(memory: WebAssembly.Memory, pointer: number, value: number) {
@@ -876,6 +921,8 @@ export async function createEngine(wasm: BufferSource | WebAssembly.Module): Pro
   }
   requireArtifactAbi(module);
   probeArtifactAbi(module);
+  // Captured by the first run and restored by every run, each into its own memory.
+  let snapshot: BootSnapshot | undefined;
 
   const engine = {
     async runCode(code: string, options: RunCodeOptions = {}): Promise<RunResult> {
@@ -914,7 +961,8 @@ export async function createEngine(wasm: BufferSource | WebAssembly.Module): Pro
       const stopVfs = () => {
         if (!vfsController.signal.aborted) vfsController.abort(signal?.reason ?? new DOMException("Execution ended", "AbortError"));
       };
-      const memory = new WebAssembly.Memory({ initial: INITIAL_PAGES, maximum: maximumPages });
+      const booted = snapshot ??= captureBootSnapshot(module);
+      const memory = new WebAssembly.Memory({ initial: Math.min(booted.pages, maximumPages), maximum: maximumPages });
       const stdout: Uint8Array[] = [];
       const stderr: Uint8Array[] = [];
       let stdoutLength = 0;
@@ -1139,6 +1187,8 @@ export async function createEngine(wasm: BufferSource | WebAssembly.Module): Pro
         instance = new WebAssembly.Instance(module, { env: { memory }, tinysandbox, wasi_snapshot_preview1: wasi });
         if (instance.exports.memory !== memory) throw new TypeError("QuickJS wasm did not re-export env.memory");
         if (typeof instance.exports._initialize === "function") instance.exports._initialize();
+        // Instantiation writes the module's data segments, so restore after it.
+        restoreBootSnapshot(booted, memory);
         const configBytes = boundedJson({
           code,
           scriptPath: options.scriptPath ?? "[eval]",

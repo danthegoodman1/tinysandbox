@@ -317,8 +317,10 @@ identical output):
 | Limits | Per-run memory cap (default 64 MB) with clean OOM errors, CPU deadline via epoch interruption (`while(true){}` exits 124), fetch response body cap, catchable `RangeError` on stack exhaustion |
 
 The checked-in module starts with 19 WebAssembly pages (1,245,184 bytes, or
-1.1875 MiB) of linear memory. The build links a 1 MiB C stack and gives QuickJS
-a 768 KiB stack limit so exhaustion remains a catchable JavaScript exception.
+1.1875 MiB) of linear memory. Booting QuickJS and the guest glue grows it to 24
+pages (1.5 MiB), the size at which every run starts. The build links a 1 MiB C
+stack and gives QuickJS a 768 KiB stack limit so exhaustion remains a catchable
+JavaScript exception.
 Run
 `node scripts/inspect-quickjs-wasm.mjs` to report the exact artifact size,
 initial memory, imports, and exports. Initial linear memory is a deterministic
@@ -1422,12 +1424,16 @@ Runtime behavior with `wasmtime` 46:
 
 | Step | Behavior |
 | --- | --- |
-| First `js` command in a process | Loads the embedded precompiled artifact. |
+| First `js` command in a process | Loads the embedded precompiled artifact, boots one guest, and keeps a copy of its memory. |
 | Fallback first command | Compiles the checked-in wasm when the embedded artifact is refused. |
-| One in-flight `js` command | Owns fresh wasm and QuickJS state for that run. |
+| Every `js` command | Restores that copy into its own store and memory, then runs the script. |
 | Sandbox with no `js` command running | Retains no per-command QuickJS state. |
 
-Each active run starts with 1,245,184 bytes of linear-memory capacity. This is a
+The copy is about 0.5 MiB per process. It is taken before any script, environment,
+or global reaches the guest, so commands share no mutable state. Each run gets its
+own clock and `Math.random()` seed.
+
+Each active run starts with 1,572,864 bytes of linear-memory capacity. This is a
 deterministic capacity floor, not an RSS measurement, and unused pages may be
 committed lazily by the operating system. The repository does not have a
 repeatable in-flight-JavaScript RSS harness, so it does not publish an RSS
