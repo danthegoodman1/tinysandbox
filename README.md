@@ -316,11 +316,11 @@ identical output):
 | Errors | Node-shaped: `.code` (`'ENOENT'`...), libuv-faithful `.errno`, `.syscall`, `.path`, messages like `ENOENT: no such file or directory, open '/x'` |
 | Limits | Per-run memory cap (default 64 MB) with clean OOM errors, CPU deadline via epoch interruption (`while(true){}` exits 124), fetch response body cap, catchable `RangeError` on stack exhaustion |
 
-The checked-in module starts with 19 WebAssembly pages (1,245,184 bytes, or
-1.1875 MiB) of linear memory. Booting QuickJS and the guest glue grows it to 24
-pages (1.5 MiB), the size at which every run starts. The build links a 1 MiB C
-stack and gives QuickJS a 768 KiB stack limit so exhaustion remains a catchable
-JavaScript exception.
+The checked-in module starts with 35 WebAssembly pages (2,293,760 bytes, or
+2.1875 MiB) of linear memory. Booting QuickJS and the guest glue grows it to 40
+pages (2.5 MiB), the size at which every run starts, so a run needs a memory cap
+of at least 2.5 MiB. The build links a 2 MiB C stack and gives QuickJS a 1.75 MiB
+stack limit so runaway recursion remains a catchable JavaScript exception.
 Run
 `node scripts/inspect-quickjs-wasm.mjs` to report the exact artifact size,
 initial memory, imports, and exports. Initial linear memory is a deterministic
@@ -1433,7 +1433,7 @@ The copy is about 0.5 MiB per process. It is taken before any script, environmen
 or global reaches the guest, so commands share no mutable state. Each run gets its
 own clock and `Math.random()` seed.
 
-Each active run starts with 1,572,864 bytes of linear-memory capacity. This is a
+Each active run starts with 2,621,440 bytes of linear-memory capacity. This is a
 deterministic capacity floor, not an RSS measurement, and unused pages may be
 committed lazily by the operating system. The repository does not have a
 repeatable in-flight-JavaScript RSS harness, so it does not publish an RSS

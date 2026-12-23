@@ -4,7 +4,7 @@
 
 #include "quickjs.h"
 
-#define TINYSANDBOX_QUICKJS_STACK_SIZE (768 * 1024)
+#define TINYSANDBOX_QUICKJS_STACK_SIZE (1792 * 1024)
 #define TINYSANDBOX_ABI_VERSION 16
 
 /* Host answer to a call: the response is staged, or it will arrive later. */

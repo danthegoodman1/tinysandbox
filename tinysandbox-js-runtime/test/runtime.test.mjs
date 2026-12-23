@@ -26,8 +26,8 @@ test("loads bytes and a precompiled module", async () => {
 });
 
 test("rejects incompatible memory and interrupt ABI at engine creation", async () => {
-  const memoryImport = [3, 101, 110, 118, 6, 109, 101, 109, 111, 114, 121, 2, 0, 19];
-  const patchedMemory = replaceSequence(bytes, memoryImport, [...memoryImport.slice(0, -1), 20]);
+  const memoryImport = [3, 101, 110, 118, 6, 109, 101, 109, 111, 114, 121, 2, 0, 35];
+  const patchedMemory = replaceSequence(bytes, memoryImport, [...memoryImport.slice(0, -1), 36]);
   await assert.rejects(() => createEngine(patchedMemory), /memory contract/);
 
   const interruptName = [...new TextEncoder().encode("should_interrupt")];
@@ -230,13 +230,13 @@ test("rejects a wasm cap below the artifact minimum before instantiation", async
 test("enforces wasm maximum, QuickJS heap, and monotonic deadline", async () => {
   const engine = await createEngine(bytes);
   const wasmOom = await engine.runCode("const x=[]; while(true) x.push(new ArrayBuffer(256*1024))", {
-    wasmMemoryBytes: 2 * 1024 * 1024,
+    wasmMemoryBytes: 3 * 1024 * 1024,
     quickjsHeapBytes: 32 * 1024 * 1024,
     timeoutMs: 2_000,
   });
   assert.equal(wasmOom.exitCode, 1);
   assert.match(wasmOom.stderr, /memory limit exceeded|out of memory/i);
-  assert.ok(wasmOom.peakWasmMemoryBytes <= 2 * 1024 * 1024);
+  assert.ok(wasmOom.peakWasmMemoryBytes <= 3 * 1024 * 1024);
 
   const heapOom = await engine.runCode("const x=[]; while(true) x.push(new ArrayBuffer(64*1024))", {
     quickjsHeapBytes: 512 * 1024,

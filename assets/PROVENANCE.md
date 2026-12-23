@@ -21,14 +21,14 @@ network, process, or environment capability; time comes from one explicit import
 - Commit: `fd0a0210b7be00957751871e7e01b8291268fc29`
 - Toolchain: WASI SDK `27.0`, `wasm32-wasip1`, downloaded from https://github.com/WebAssembly/wasi-sdk/releases/tag/wasi-sdk-27
 - Host used for the checked-in artifact: Linux x86_64, WASI SDK asset `wasi-sdk-27.0-x86_64-linux.tar.gz`. The same host rebuilt the previous (ABI 13, macOS arm64) artifact byte for byte.
-- Build flags: `-Oz -DNDEBUG -D_GNU_SOURCE -DTINYSANDBOX_WASI_STACK_LIMIT -mexec-model=reactor`, linked with `--allow-undefined`, `--import-memory`, `-z stack-size=1048576`, explicit exports `tinysandbox_alloc`, `tinysandbox_free`, `tinysandbox_abi_version`, `tinysandbox_boot`, `tinysandbox_run`, `tinysandbox_resolve`, `tinysandbox_timer_delay`, `tinysandbox_wake`, and the imported memory, then stripped with `llvm-strip`
+- Build flags: `-O2 -DNDEBUG -D_GNU_SOURCE -DTINYSANDBOX_WASI_STACK_LIMIT -mexec-model=reactor`, linked with `--allow-undefined`, `--import-memory`, `-z stack-size=2097152`, explicit exports `tinysandbox_alloc`, `tinysandbox_free`, `tinysandbox_abi_version`, `tinysandbox_boot`, `tinysandbox_run`, `tinysandbox_resolve`, `tinysandbox_timer_delay`, `tinysandbox_wake`, and the imported memory, then stripped with `llvm-strip`
 - Source patches: the build script enables QuickJS's stack-limit branch under WASI so `JS_SetMaxStackSize` raises catchable `RangeError` exceptions before wasmtime stack traps, and appends `JS_ReseedMathRandom` so each run gets its own `Math.random()` seed
-- QuickJS stack limit: 786,432 bytes (`768 KiB`), leaving headroom inside the linked 1 MiB C stack
+- QuickJS stack limit: 1,835,008 bytes (`1.75 MiB`), leaving headroom inside the linked 2 MiB C stack. `-O2` frames take 1.6 to 2.4 times the guest stack of `-Oz` frames
 - QuickJS sources linked: `quickjs.c`, `dtoa.c`, `libregexp.c`, `libunicode.c`
 - Tinysandbox shim: `src/js/quickjs_shim.c`
-- Artifact: 647,357 bytes, SHA-256 `afe344619526ff69c04579801d22b56717e3c1a0fa5dbe72130cbf85340613a7`
-- Initial linear memory: 19 WebAssembly pages, 1,245,184 bytes (1.1875 MiB)
-- Booted linear memory: 24 WebAssembly pages, 1,572,864 bytes (1.5 MiB)
+- Artifact: 1,054,545 bytes, SHA-256 `9193e3c5140b93221f408d4cddf6e1ed10ec03cea999d601f13faabb75f8c445`
+- Initial linear memory: 35 WebAssembly pages, 2,293,760 bytes (2.1875 MiB)
+- Booted linear memory: 40 WebAssembly pages, 2,621,440 bytes (2.5 MiB)
 
 Inspect the artifact without installing `wasm-tools` or another package:
 

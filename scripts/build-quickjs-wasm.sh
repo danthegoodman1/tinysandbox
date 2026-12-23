@@ -77,7 +77,7 @@ TMP_OUT="${WORK}/quickjs-tinysandbox.wasm"
 "${CC}" \
   --target=wasm32-wasip1 \
   -mexec-model=reactor \
-  -Oz \
+  -O2 \
   -DNDEBUG \
   -D_GNU_SOURCE \
   -DTINYSANDBOX_WASI_STACK_LIMIT \
@@ -89,7 +89,7 @@ TMP_OUT="${WORK}/quickjs-tinysandbox.wasm"
   "${SRC_DIR}/libunicode.c" \
   -Wl,--allow-undefined \
   -Wl,--import-memory \
-  -Wl,-z,stack-size=1048576 \
+  -Wl,-z,stack-size=2097152 \
   -Wl,--export=tinysandbox_alloc \
   -Wl,--export=tinysandbox_free \
   -Wl,--export=tinysandbox_abi_version \
